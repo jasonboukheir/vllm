@@ -572,8 +572,11 @@ class VllmConfig:
         # Recycling-aware KV cache specs (sliding-window, chunked-local) reserve
         # for this because out-of-window blocks are freed on the processed-token
         # basis, so in-flight steps transiently keep their blocks.
+        # The drafter can write beyond the last scheduled target token. Include
+        # that trailing margin in both startup sizing and runtime admission.
         return (
             self.max_concurrent_batches * self.scheduler_config.max_num_batched_tokens
+            + self.num_lookahead_tokens
         )
 
     @property

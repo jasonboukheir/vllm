@@ -206,8 +206,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        if vllm_config.parallel_config.use_ubatching:
-            # A microbatched target forward builds only per-microbatch metadata.
+        if vllm_config.parallel_config.use_ubatching or (
+            vllm_config.cache_config.cache_dtype.startswith("kvarn_")
+        ):
+            # A microbatched target has only slice metadata. KVarN target and
+            # draft builders own distinct mutable tail pools.
             self.can_reuse_target_attn_metadata = False
 
         self.eplb_state: EplbState | None = None
