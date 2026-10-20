@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -614,7 +614,17 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        # The connector binds this to the GPU coordinator's exact replay rule.
+        self.replay_boundaries: Callable[[int], tuple[int, ...]] = lambda n: (n - 1,)
         self.manager: OffloadingManager = spec.get_manager()
+        # IDs are local to each physical pool. Keep transfer fences distinct
+        # when attention and recurrent pools reuse the same numeric ID.
+        assert kv_cache_config.kv_cache_pools is not None
+        self._num_physical_pools = len(kv_cache_config.kv_cache_pools)
+        self._group_pool_ids = tuple(
+            kv_cache_config.pool_id_for_group(group_id)
+            for group_id in range(len(kv_cache_config.kv_cache_groups))
+        )
         self._connector_stats = OffloadingConnectorStats()
         self.use_lookahead_block_hashes = vllm_config.num_hash_lookahead_tokens > 0
 
@@ -801,6 +811,10 @@ class OffloadingConnectorScheduler:
         job_id = self._job_counter
         self._job_counter += 1
         return job_id
+
+    def _physical_block_id(self, group_id: int, block_id: int) -> int:
+        # This identity survives changes to a pool's committed capacity.
+        return block_id * self._num_physical_pools + self._group_pool_ids[group_id]
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1507,9 +1521,11 @@ class OffloadingConnectorScheduler:
         # Track allocated block IDs regardless of num_external_tokens so
         # re-allocation flush detection sees blocks allocated by other
         # connectors in a MultiConnector setup.
-        for group_blocks in blocks.blocks:
+        for group_id, group_blocks in enumerate(blocks.blocks):
             self._current_batch_allocated_block_ids.update(
-                block.block_id for block in group_blocks if block.block_id != 0
+                self._physical_block_id(group_id, block.block_id)
+                for block in group_blocks
+                if block.block_id != 0
             )
 
         if num_external_tokens == 0:
@@ -1678,10 +1694,14 @@ class OffloadingConnectorScheduler:
                     new_blocks = block_id_groups[group_config.group_idx]
                     for bid in new_blocks:
                         if bid != 0:
-                            self._current_batch_allocated_block_ids.add(bid)
+                            self._current_batch_allocated_block_ids.add(
+                                self._physical_block_id(group_config.group_idx, bid)
+                            )
 
         for copy in scheduler_output.kv_cache_block_copies or ():
-            self._current_batch_allocated_block_ids.add(copy.dst_block_id)
+            self._current_batch_allocated_block_ids.add(
+                self._physical_block_id(copy.group_id, copy.dst_block_id)
+            )
 
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
@@ -1699,7 +1719,10 @@ class OffloadingConnectorScheduler:
                     end = ends[i] if ends is not None else len(group_state.block_ids)
                     for j in range(start, end):
                         if (
-                            group_state.block_ids[j]
+                            self._physical_block_id(
+                                self.config.kv_group_configs[grp_idx].group_idx,
+                                group_state.block_ids[j],
+                            )
                             in self._current_batch_allocated_block_ids
                         ):
                             group_state.block_ids[j] = 0
@@ -1745,13 +1768,16 @@ class OffloadingConnectorScheduler:
 
                 job_id = self._generate_job_id()
                 req_status.transfer_jobs.add(job_id)
-                self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
+                physical_id = self._physical_block_id(group_idx, block_id)
+                self._block_id_to_pending_jobs.setdefault(physical_id, set()).add(
+                    job_id
+                )
                 self._jobs[job_id] = TransferJobStatus(
                     req_id=req_id,
                     pending_count=self.config.num_workers,
                     keys=(key,),
                     is_store=True,
-                    fenced_block_ids=[block_id],
+                    fenced_block_ids=[physical_id],
                 )
                 group_sizes = [0] * num_groups
                 group_sizes[config_idx] = 1
@@ -1896,14 +1922,23 @@ class OffloadingConnectorScheduler:
 
             job_id = self._generate_job_id()
             req_status.transfer_jobs.add(job_id)
-            for block_id in source_blocks:
-                self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
+            source_physical_ids = [
+                self._physical_block_id(
+                    self.config.kv_group_configs[group_idx].group_idx,
+                    block_ids[group_idx],
+                )
+                for group_idx in accepted_groups
+            ]
+            for physical_id in source_physical_ids:
+                self._block_id_to_pending_jobs.setdefault(physical_id, set()).add(
+                    job_id
+                )
             self._jobs[job_id] = TransferJobStatus(
                 req_id=req_id,
                 pending_count=self.config.num_workers,
                 keys=tuple(dict.fromkeys(store_output.keys_to_store)),
                 is_store=True,
-                fenced_block_ids=source_blocks,
+                fenced_block_ids=source_physical_ids,
             )
             store_jobs[job_id] = TransferJob(
                 req_id=req_id,
@@ -2018,7 +2053,7 @@ class OffloadingConnectorScheduler:
 
             reachable_boundaries: tuple[int, ...] = ()
             if self.config.retention_interval is not None:
-                reachable_boundaries = (req.num_prompt_tokens - 1,)
+                reachable_boundaries = self.replay_boundaries(req.num_prompt_tokens)
                 if req.shared_prefix_boundary:
                     reachable_boundaries += (req.shared_prefix_boundary,)
 
@@ -2213,10 +2248,13 @@ class OffloadingConnectorScheduler:
                         num_group_blocks += 1
                         if block_id == 0:
                             continue
+                        physical_id = self._physical_block_id(
+                            group_config.group_idx, block_id
+                        )
                         if is_sliding_window:
-                            fenced_block_ids.append(block_id)
+                            fenced_block_ids.append(physical_id)
                         else:
-                            deferred_fence_block_ids.append(block_id)
+                            deferred_fence_block_ids.append(physical_id)
 
                 group_sizes.append(num_group_blocks)
                 block_indices.append(start_gpu_block_idx or 0)

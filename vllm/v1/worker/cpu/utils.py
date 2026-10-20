@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -37,11 +38,15 @@ class CPUKVBlockZeroer(KVBlockZeroer):
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
         static_forward_context: dict[str, Any],
-        num_blocks: int,
+        num_blocks: int | Sequence[int],
         runner_only_attn_layers: set[str] | None = None,
+        group_pool_ids: Sequence[int] | None = None,
     ) -> None:
         self.device = device
-        self._cache_views: list[tuple[torch.Tensor, int]] = []
+        self._group_pool_ids = group_pool_ids
+        self._views_by_pool: defaultdict[int, list[tuple[torch.Tensor, int]]] = (
+            defaultdict(list)
+        )
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
@@ -51,7 +56,8 @@ class CPUKVBlockZeroer(KVBlockZeroer):
                 continue
             if group.kv_cache_group_id >= len(kernel_block_sizes):
                 continue
-            kernel_block_size = kernel_block_sizes[group.kv_cache_group_id]
+            group_id = group.kv_cache_group_id
+            kernel_block_size = kernel_block_sizes[group_id]
             assert spec.block_size % kernel_block_size == 0
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
@@ -59,25 +65,50 @@ class CPUKVBlockZeroer(KVBlockZeroer):
                 kv_cache = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv_cache, torch.Tensor):
                     continue
+                pool_id = 0 if group_pool_ids is None else group_pool_ids[group_id]
+                group_blocks = (
+                    num_blocks if isinstance(num_blocks, int) else num_blocks[group_id]
+                )
                 if group.kernel_block_stride:
                     kv_cache = group.map_kv_cache_to_manager_blocks(
-                        kv_cache, num_blocks
+                        kv_cache, group_blocks
                     )
                 if kv_cache.device.type != self.device.type:
                     continue
-                assert kv_cache.shape[0] % num_blocks == 0, (
+                assert kv_cache.shape[0] % group_blocks == 0, (
                     f"{layer_name}: {kv_cache.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
+                    f"multiple of {group_blocks} logical blocks"
                 )
-                self._cache_views.append((kv_cache, kv_cache.shape[0] // num_blocks))
+                self._views_by_pool[pool_id].append(
+                    (kv_cache, kv_cache.shape[0] // group_blocks)
+                )
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
-        if not block_ids or not self._cache_views:
+        for views in self._views_by_pool.values():
+            self._zero_views(views, block_ids)
+
+    def zero_block_ids_by_group(
+        self, group_block_ids: Sequence[tuple[int, list[int]]]
+    ) -> None:
+        ids_by_pool: defaultdict[int, set[int]] = defaultdict(set)
+        for group_id, ids in group_block_ids:
+            pool_id = (
+                0 if self._group_pool_ids is None else self._group_pool_ids[group_id]
+            )
+            ids_by_pool[pool_id].update(ids)
+        for pool_id, ids in ids_by_pool.items():
+            self._zero_views(self._views_by_pool[pool_id], list(ids))
+
+    @staticmethod
+    def _zero_views(
+        views: list[tuple[torch.Tensor, int]], block_ids: list[int]
+    ) -> None:
+        if not block_ids or not views:
             return
 
         logical_block_ids = torch.tensor(block_ids, dtype=torch.int64)
         indices_by_ratio = {1: logical_block_ids}
-        for kv_cache, blocks_per_logical_block in self._cache_views:
+        for kv_cache, blocks_per_logical_block in views:
             kernel_block_ids = indices_by_ratio.get(blocks_per_logical_block)
             if kernel_block_ids is None:
                 offsets = torch.arange(blocks_per_logical_block, dtype=torch.int64)

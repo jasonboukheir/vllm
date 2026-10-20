@@ -66,7 +66,16 @@ class KVQuantMode(IntEnum):
     # generic kernel mode (is_per_token_head / is_nvfp4 / is_turboquant all
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
-    CUSTOM = 12
+    CUSTOM = 99
+
+    # Keep fork-local KVarN modes in a separate range so additions to the
+    # upstream enum cannot silently alias a cache ABI during refreshes.
+    KVARN_K4V2_G128 = 100
+    KVARN_K4V4_G128 = 101
+    KVARN_K4V2_G64 = 102
+    KVARN_K4V4_G64 = 103
+    KVARN_K4V4_G128_COMPACT = 104
+    KVARN_K4V2_G128_COMPACT = 105
 
     @property
     def is_per_token_head(self) -> bool:
@@ -106,6 +115,29 @@ class KVQuantMode(IntEnum):
         """True for the UltraQuant 4-bit KV-cache format."""
         return self == KVQuantMode.ULTRAQUANT_4BIT
 
+    @property
+    def is_custom_mode(self) -> bool:
+        """True when a platform backend fully self-manages kernel dispatch.
+
+        The attention selector should defer to the backend's own kernel
+        selection rather than a generic per-token-head / fp8 / turboquant
+        path. Distinct from NONE (which means non-quantized): CUSTOM is
+        quantized, just with no generic kernel mode.
+        """
+        return self == KVQuantMode.CUSTOM
+
+    @property
+    def is_kvarn(self) -> bool:
+        """True for KVarN variance-normalized KV-cache modes."""
+        return self in (
+            KVQuantMode.KVARN_K4V2_G128,
+            KVQuantMode.KVARN_K4V4_G128,
+            KVQuantMode.KVARN_K4V2_G64,
+            KVQuantMode.KVARN_K4V4_G64,
+            KVQuantMode.KVARN_K4V4_G128_COMPACT,
+            KVQuantMode.KVARN_K4V2_G128_COMPACT,
+        )
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
@@ -133,6 +165,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
+    if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("kvarn_"):
+        return KVQuantMode[kv_cache_dtype.upper()]
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE
@@ -1528,6 +1562,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    pool_id: int = 0  # physical backing allocation for this placement
 
 
 class KVCacheGroupRole(StrEnum):
@@ -1555,6 +1590,16 @@ class KVCacheGroupSpec:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+
+
+@dataclass
+class KVCachePoolSpec:
+    """A physical block-ID namespace shared by one or more cache groups."""
+
+    num_blocks: int
+    group_ids: list[int]
+    blocks_per_quantum: int = 0
+    """Pages per full-attention token quantum; zero for a bounded state pool."""
 
 
 @dataclass
@@ -1589,6 +1634,99 @@ class KVCacheConfig:
 
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
+    kv_cache_pools: list[KVCachePoolSpec] | None = None
+    """Physical cache pools, or one shared legacy pool when omitted."""
+
+    def _init_pools(self) -> None:
+        implicit_pool = self.kv_cache_pools is None
+        if self.kv_cache_pools is None:
+            self.kv_cache_pools = [
+                KVCachePoolSpec(
+                    num_blocks=self.num_blocks,
+                    group_ids=list(range(len(self.kv_cache_groups))),
+                )
+            ]
+
+        group_pool_ids: list[int | None] = [None] * len(self.kv_cache_groups)
+        for pool_id, pool in enumerate(self.kv_cache_pools):
+            if pool.num_blocks < 0 or (pool.num_blocks == 0 and not implicit_pool):
+                raise ValueError("KV cache pools must contain at least one block")
+            for group_id in pool.group_ids:
+                if not 0 <= group_id < len(self.kv_cache_groups):
+                    raise ValueError(f"Invalid KV cache group id: {group_id}")
+                if group_pool_ids[group_id] is not None:
+                    raise ValueError(
+                        f"KV cache group {group_id} belongs to multiple pools"
+                    )
+                group_pool_ids[group_id] = pool_id
+        if any(pool_id is None for pool_id in group_pool_ids):
+            raise ValueError("Every KV cache group must belong to one pool")
+        self._group_pool_ids = tuple(group_pool_ids)
+        if self.kv_cache_pools:
+            self.num_blocks = min(pool.num_blocks for pool in self.kv_cache_pools)
+
+    def pool_id_for_group(self, group_id: int) -> int:
+        pool_id = self._group_pool_ids[group_id]
+        assert pool_id is not None
+        return pool_id
+
+    def num_blocks_for_group(self, group_id: int) -> int:
+        return self.num_blocks_for_pool(self.pool_id_for_group(group_id))
+
+    def num_blocks_for_pool(self, pool_id: int) -> int:
+        assert self.kv_cache_pools is not None
+        if len(self.kv_cache_pools) == 1 and pool_id == 0:
+            return self.num_blocks
+        return self.kv_cache_pools[pool_id].num_blocks
+
+    @property
+    def extensible_capacity(self) -> int:
+        if not self.has_independent_kv_cache_pools:
+            return self.num_blocks
+        assert self.kv_cache_pools is not None
+        return min(
+            1 + (pool.num_blocks - 1) // pool.blocks_per_quantum
+            for pool in self.kv_cache_pools
+            if pool.blocks_per_quantum
+        )
+
+    def resized_pool_counts(self, quanta: int) -> list[int]:
+        """Reserve block zero in each pool. Only full attention grows with context."""
+        if not 1 <= quanta <= self.extensible_capacity:
+            raise ValueError(f"Invalid extensible KV capacity {quanta}")
+        if not self.has_independent_kv_cache_pools:
+            return [quanta]
+        assert self.kv_cache_pools is not None
+        return [
+            1 + (quanta - 1) * pool.blocks_per_quantum
+            if pool.blocks_per_quantum
+            else pool.num_blocks
+            for pool in self.kv_cache_pools
+        ]
+
+    def resize_pools(self, quanta: int) -> None:
+        counts = self.resized_pool_counts(quanta)
+        assert self.kv_cache_pools is not None
+        self.kv_cache_pools = [
+            replace(pool, num_blocks=count)
+            for pool, count in zip(self.kv_cache_pools, counts, strict=True)
+        ]
+        self.num_blocks = min(counts)
+
+    @property
+    def has_independent_kv_cache_pools(self) -> bool:
+        assert self.kv_cache_pools is not None
+        return len(self.kv_cache_pools) > 1
+
+    @property
+    def max_num_blocks(self) -> int:
+        assert self.kv_cache_pools is not None
+        return max((pool.num_blocks for pool in self.kv_cache_pools), default=0)
+
+    @property
+    def num_managed_groups(self) -> int:
+        """Number of scheduler-managed groups assigned to physical pools."""
+        return len(self._group_pool_ids)
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
@@ -1600,6 +1738,7 @@ class KVCacheConfig:
     """
 
     def __post_init__(self) -> None:
+        self._init_pools()
         self.needs_kv_cache_zeroing = (
             self.has_mamba_layers or self.has_mixed_precision_kv_cache
         )
@@ -1668,7 +1807,7 @@ class KVCacheConfig:
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing ``tensor``."""
         if not tensor.host_resident:
-            return self.num_blocks
+            return self.num_blocks_for_pool(tensor.pool_id)
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 

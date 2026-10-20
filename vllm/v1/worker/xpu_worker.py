@@ -7,6 +7,9 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.determinism.request_stable_linear import (
+    configure_xpu_kvarn_request_stability,
+)
 from vllm.platforms import current_platform
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import set_random_seed
@@ -19,6 +22,27 @@ from vllm.v1.worker.xpu_model_runner import (
 from .utils import request_memory
 
 logger = init_logger(__name__)
+
+
+def _configure_kvarn_onednn_determinism(cache_dtype: str | None) -> bool | None:
+    """Enable the qualified deterministic oneDNN policy for KVarN."""
+    if not isinstance(cache_dtype, str) or not cache_dtype.startswith("kvarn_"):
+        return None
+
+    deterministic = True
+    source = "release-default"
+
+    # KVarN requires repeatable model projections as well as repeatable cache
+    # operations. oneDNN may otherwise select global split-K XPU matmuls whose
+    # floating-point accumulation order varies between identical requests.
+    torch.backends.mkldnn.deterministic = deterministic
+    logger.info_once(
+        "[KVARN_FACTORY] selected_onednn_deterministic=%s; selector_source=%s; "
+        "immutable for engine lifetime",
+        str(deterministic).lower(),
+        source,
+    )
+    return deterministic
 
 
 class XPUWorker(Worker):
@@ -167,6 +191,9 @@ class XPUWorker(Worker):
             ).total_memory
         else:
             raise RuntimeError(f"Unsupported device type: {self.device_config.device}")
+
+        _configure_kvarn_onednn_determinism(self.cache_config.cache_dtype)
+        configure_xpu_kvarn_request_stability(self.vllm_config)
 
         ENV_CCL_ATL_TRANSPORT = os.getenv("CCL_ATL_TRANSPORT", "ofi")
         ENV_LOCAL_WORLD_SIZE = os.getenv(

@@ -413,6 +413,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
+    allocate_pool: Callable[[int, int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -434,6 +435,7 @@ def init_kv_cache(
                 vllm_config.cache_config.get_resolved_kv_cache_layout(),
                 kernel_block_sizes,
                 allocate=allocate,
+                allocate_pool=allocate_pool,
             )
     return bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
