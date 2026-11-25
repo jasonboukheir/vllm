@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ctypes bindings for the CUDA (`cuMem*`) and HIP (`hipMem*`) virtual memory
-management APIs, used by :class:`vllm.utils.extensible_tensor.ExtensibleTensor`.
-"""
+"""CUDA, ROCm and XPU virtual memory drivers for extensible tensors."""
 
 from __future__ import annotations
 
@@ -506,6 +504,10 @@ def get_vmm_driver() -> VmmDriver:
 
     if torch.version.hip is not None:
         return HipVmmDriver()
+    if getattr(torch.version, "xpu", None) is not None:
+        from vllm_xpu_kernels.xpumem_allocator import vmm
+
+        return vmm
     return CudaVmmDriver()
 
 
@@ -516,13 +518,13 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
     Checks library load, entry points, known runtime defects (by probing), and
     one reserve/create/map/set-access/unmap/release round trip of a single
     granule, created with `export_handle_types` (see `VmmDriver.create`).
-    Covers WSL2 and non-CUDA/ROCm builds.
+    Covers CUDA, ROCm and XPU builds.
     """
     try:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm device is available"
+            return "no accelerator device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)
