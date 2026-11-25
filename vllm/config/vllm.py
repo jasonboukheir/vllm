@@ -3201,8 +3201,10 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not current_platform.is_cuda_alike():
-            unsupported = "it is only supported on CUDA and ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            unsupported = "it requires a CUDA, ROCm or XPU virtual memory backend"
+        elif current_platform.is_xpu() and kv_cache_access != KVCacheAccess.IN_PROCESS:
+            unsupported = "XPU driver mappings support in-process KV transfers"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -3253,9 +3255,13 @@ class VllmConfig:
             and not imex_channel_available()
         )
         if requested is None:
-            enabled = unsupported is None and (exports_fd or not fabric_unavailable)
+            enabled = (
+                unsupported is None
+                and not current_platform.is_xpu()
+                and (exports_fd or not fabric_unavailable)
+            )
             cache_config.enable_extensible_kv_cache = enabled
-            if unsupported is None and not enabled:
+            if unsupported is None and fabric_unavailable and not enabled:
                 logger.info(
                     "Extensible KV cache off: without an IMEX channel, KV transfers "
                     "within a host (e.g. NIXL) would lose NVLink and fall back to "

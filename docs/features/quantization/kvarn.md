@@ -81,6 +81,18 @@ For independent pools, `--num-gpu-blocks-override` sets the physical block count
 pools retain their concurrency reservations. Overrides exceeding the profiled
 memory budget fail before allocation.
 
+### Extensible KV cache
+
+On an Intel XPU that supports SYCL virtual memory, pass
+`--enable-extensible-kv-cache` to size the physical cache after warmup.
+The worker reserves a stable address range per pool and commits the pages that
+fit within its measured memory budget. Full-attention capacity grows with
+available memory. Recurrent and sliding-window pools keep their reservations
+for the configured concurrency and speculative lookahead. The in-process
+`IndependentCPUOffloadingSpec` connector receives the committed extents.
+Use the fixed allocator for connectors that need exported GPU memory handles
+or for an explicit `--num-gpu-blocks-override`.
+
 Unsupported speculative methods, draft counts and serving combinations fail
 the XPU KVarN guard. Graph execution remains unsupported for this XPU profile.
 Use `--kv-cache-dtype bfloat16` for an explicit unquantized cache control at a
