@@ -482,6 +482,8 @@ class CommonAttentionMetadata:
     _token_to_req_indices_cache: torch.Tensor | None = None
     seq_lens_cpu_exact: np.ndarray | None = None
     """Host sequence lengths corrected for earlier speculative rejections."""
+    kvarn_page_lens_cpu: np.ndarray | None = None
+    """Lengths sufficient for KVarN page ownership; numerical lengths stay on device."""
     rows_with_slots_cpu: np.ndarray | None = None
     """Whether each row owns cache slots on this rank (V2 single-device KVarN)."""
 
@@ -555,6 +557,7 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
             seq_lens_cpu_exact=maybe_slice_reqs(self.seq_lens_cpu_exact),
+            kvarn_page_lens_cpu=maybe_slice_reqs(self.kvarn_page_lens_cpu),
             rows_with_slots_cpu=maybe_slice_reqs(self.rows_with_slots_cpu),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )

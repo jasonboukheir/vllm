@@ -40,8 +40,8 @@ def _configure_kvarn_onednn_determinism(cache_dtype: str | None) -> bool | None:
         deterministic = value == "1"
         source = "KVARN_ONEDNN_DETERMINISTIC"
     else:
-        deterministic = torch.backends.mkldnn.deterministic
-        source = "torch-default"
+        deterministic = True
+        source = "release-default"
     torch.backends.mkldnn.deterministic = deterministic
     logger.info_once(
         "[KVARN_FACTORY] selected_onednn_deterministic=%s; selector_source=%s; "

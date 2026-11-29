@@ -551,7 +551,12 @@ def build_attn_metadata(
         if kvarn_host is not None and i in kvarn_host.block_tables:
             common_attn_metadata_extra_kwargs.update(
                 block_table_cpu=kvarn_host.block_tables[i][:num_reqs],
-                seq_lens_cpu_exact=kvarn_host.seq_lens[:num_reqs],
+                seq_lens_cpu_exact=None
+                if kvarn_host.device_lengths
+                else kvarn_host.seq_lens[:num_reqs],
+                kvarn_page_lens_cpu=kvarn_host.seq_lens[:num_reqs]
+                if kvarn_host.device_lengths
+                else None,
                 rows_with_slots_cpu=kvarn_host.rows_with_slots[:num_reqs],
             )
         common_attn_metadata = CommonAttentionMetadata(

@@ -1213,6 +1213,10 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         _for_cudagraph_capture=False,
     ):
         cam = common_attn_metadata
+        if KVarNAttentionImpl._sink_uploads:
+            KVarNAttentionImpl._sink_uploads[:] = [
+                item for item in KVarNAttentionImpl._sink_uploads if not item[0].query()
+            ]
         assert self.reorder_batch_threshold is not None
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             cam, decode_threshold=self.reorder_batch_threshold
@@ -1221,7 +1225,13 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         # The CPU upper bound may include rejected speculative tokens and must
         # never decide which tiles are safe to quantize permanently.
         exact = getattr(cam, "seq_lens_cpu_exact", None)
-        seq_lens_cpu = (exact if exact is not None else cam.seq_lens).tolist()
+        page_lens = getattr(cam, "kvarn_page_lens_cpu", None)
+        if page_lens is not None:
+            # Every possible rejection is strictly inside the same tile. This
+            # host view is valid only for page ownership and fullness checks.
+            seq_lens_cpu = page_lens.tolist()
+        else:
+            seq_lens_cpu = (exact if exact is not None else cam.seq_lens).tolist()
         # Per-request query length this step (already on CPU; no extra sync).
         # query_len > 1 for prefill chunks and for speculative-decode verify
         # steps (MTP / draft). Used by flush detection to compute the COMMITTED
@@ -1280,10 +1290,6 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         # step. The allocator state is class-level on KVarNAttentionImpl
         # and we mutate it here (in the builder, outside any captured
         # region). do_kv_cache_update then only READS block_to_slot_t.
-        from vllm.v1.attention.backends.kvarn_attn import (
-            KVarNAttentionImpl,
-        )  # local import
-
         # Pool slots are needed ONLY for blocks that physically live in the fp16
         # tail pool: each request's sink (block_table[r][0], kept fp16 for the
         # request's lifetime) and the blocks receiving writes THIS step —
@@ -1450,7 +1456,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                 if b >= bt_rows or bt_cols == 0:
                     break
                 s0 = int(block_table_np[b, 0])
-                if s0 < 0:
+                if s0 < 0 or seq_lens_cpu[b] <= 0 or query_lens_cpu[b] <= 0:
                     continue
                 row0_set.add(s0)
                 if b in padded_rows:
@@ -1461,7 +1467,8 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     restore_sinks[s0] = pending
                     self._block_fill[s0] = GROUP
                     sinks.add(s0)
-                    changed_sinks[s0] = True
+                    if s0 < is_sink_t.shape[0]:
+                        changed_sinks[s0] = True
                     KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                 if s0 in sinks:
                     blocks_needed.add(s0)  # live/retired sink keeps its slot
@@ -1703,18 +1710,29 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
 
             # Restore only sinks adopted by this batch, after reclaim creates
             # space. Pending/canceled loads never occupy GPU tail-pool slots.
-            for bid, layer_payloads in restore_sinks.items():
-                slot = dict_map[bid]
-                for impl in group_impls:
-                    payload = layer_payloads[impl.layer_name]
-                    impl._ensure_pool(device, num_blocks_hint=bid + 1)
-                    k = impl._tail_K_pool[slot]
-                    v = impl._tail_V_pool[slot]
-                    n = k.numel()
-                    values = payload.view(torch.float16)
-                    non_blocking = payload.is_pinned()
-                    k.copy_(values[:n].view_as(k), non_blocking=non_blocking)
-                    v.copy_(values[n:].view_as(v), non_blocking=non_blocking)
+            if restore_sinks:
+                pinned = []
+                try:
+                    for bid, layer_payloads in restore_sinks.items():
+                        slot = dict_map[bid]
+                        for impl in group_impls:
+                            payload = layer_payloads[impl.layer_name]
+                            impl._ensure_pool(device, num_blocks_hint=bid + 1)
+                            k = impl._tail_K_pool[slot]
+                            v = impl._tail_V_pool[slot]
+                            n = k.numel()
+                            values = payload.view(torch.float16)
+                            non_blocking = payload.is_pinned()
+                            if non_blocking:
+                                pinned.append(payload)
+                            k.copy_(values[:n].view_as(k), non_blocking=non_blocking)
+                            v.copy_(values[n:].view_as(v), non_blocking=non_blocking)
+                finally:
+                    if pinned:
+                        stream = torch.get_device_module(device).current_stream(device)
+                        KVarNAttentionImpl._sink_uploads.append(
+                            (stream.record_event(), pinned)
+                        )
 
             for bid in blocks_needed:
                 pending_restores.pop(bid, None)
@@ -1733,9 +1751,6 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         fa_cu_seqlens_q = fa_cu_seqlens_k = None
         prefill_fa_cu_seqlens_k = None
         if not elide_fa_cu_seqlens:
-            cu_seqlens_k_h = [0]
-            for sl in seq_lens_cpu:
-                cu_seqlens_k_h.append(cu_seqlens_k_h[-1] + sl)
             cap = B + 1
             stage = self._metadata_stages.acquire()
             stage_depth = self._metadata_stages.depth
@@ -1773,23 +1788,42 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
             k_host = self._cu_seqlens_k_host[stage]
             for i in range(B + 1):
                 q_host[i] = i
-                k_host[i] = cu_seqlens_k_h[i]
             fa_cu_seqlens_q = self._cu_seqlens_q_buf[: B + 1]
             fa_cu_seqlens_k = self._cu_seqlens_k_buf[: B + 1]
             fa_cu_seqlens_q.copy_(q_host[: B + 1], non_blocking=True)
-            fa_cu_seqlens_k.copy_(k_host[: B + 1], non_blocking=True)
+            if page_lens is not None:
+                fa_cu_seqlens_k[:1].zero_()
+                torch.cumsum(
+                    cam.seq_lens[:B], dim=0, dtype=torch.int32, out=fa_cu_seqlens_k[1:]
+                )
+            else:
+                cu_seqlens_k_h = [0]
+                for sl in seq_lens_cpu:
+                    cu_seqlens_k_h.append(cu_seqlens_k_h[-1] + sl)
+                for i in range(B + 1):
+                    k_host[i] = cu_seqlens_k_h[i]
+                fa_cu_seqlens_k.copy_(k_host[: B + 1], non_blocking=True)
             if 0 < num_decodes < B:
                 prefill_count = B - num_decodes
-                prefill_k_host = self._prefill_cu_seqlens_k_host[stage]
-                prefill_base = cu_seqlens_k_h[num_decodes]
-                for i in range(prefill_count + 1):
-                    prefill_k_host[i] = cu_seqlens_k_h[num_decodes + i] - prefill_base
                 prefill_fa_cu_seqlens_k = self._prefill_cu_seqlens_k_buf[
                     : prefill_count + 1
                 ]
-                prefill_fa_cu_seqlens_k.copy_(
-                    prefill_k_host[: prefill_count + 1], non_blocking=True
-                )
+                if page_lens is not None:
+                    torch.sub(
+                        fa_cu_seqlens_k[num_decodes:],
+                        fa_cu_seqlens_k[num_decodes],
+                        out=prefill_fa_cu_seqlens_k,
+                    )
+                else:
+                    prefill_k_host = self._prefill_cu_seqlens_k_host[stage]
+                    prefill_base = cu_seqlens_k_h[num_decodes]
+                    for i in range(prefill_count + 1):
+                        prefill_k_host[i] = (
+                            cu_seqlens_k_h[num_decodes + i] - prefill_base
+                        )
+                    prefill_fa_cu_seqlens_k.copy_(
+                        prefill_k_host[: prefill_count + 1], non_blocking=True
+                    )
 
         # ── Verify (spec-as-decode) plan ─────────────────────────────────
         # When the decode portion carries multi-token queries (an MTP verify
@@ -1833,7 +1867,10 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                 full = committed + ql
                 for j in range(ql):
                     req_host[i] = b
-                    seqlen_host[i] = full if non_causal else committed + j + 1
+                    if page_lens is None:
+                        seqlen_host[i] = full if non_causal else committed + j + 1
+                    else:
+                        seqlen_host[i] = 0 if non_causal else j + 1 - ql
                     i += 1
             # Uniform query length -> the shared-dequant verify kernel (the
             # request's tokens share each block's dequant); this is always the
@@ -1846,6 +1883,20 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
             vq_seqlen_t = self._vq_seqlen_buf[:num_decode_tokens]
             vq_req_t.copy_(req_host[:num_decode_tokens], non_blocking=True)
             vq_seqlen_t.copy_(seqlen_host[:num_decode_tokens], non_blocking=True)
+            if page_lens is not None:
+                # For exact rows as well as unresolved rows, reproduce
+                # max(seq_len - ql, 0) + ql even for masked short rows.
+                lens = cam.seq_lens.index_select(0, vq_req_t)
+                if any(
+                    sl < ql
+                    for sl, ql in zip(seq_lens_cpu[:num_decodes], query_lens_cpu)
+                ):
+                    widths = (
+                        cam.query_start_loc[1 : num_decodes + 1]
+                        - cam.query_start_loc[:num_decodes]
+                    )
+                    lens = torch.maximum(lens, widths.index_select(0, vq_req_t))
+                vq_seqlen_t.add_(lens)
 
         # The event is recorded after every H2D copy issued above on the current
         # stream. The corresponding host slot cannot be refilled until acquire()
@@ -1888,7 +1939,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
             ),
             has_cached_multiquery=has_cached_multiquery,
             prefill_has_cached_multiquery=prefill_has_cached_multiquery,
-            seq_lens_cpu=seq_lens_cpu,
+            seq_lens_cpu=seq_lens_cpu if page_lens is None else None,
             # not consumed downstream; build() uses block_table_np
             block_table_cpu=None,
             slot_mapping_cpu=None,
@@ -2052,6 +2103,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         weakref.WeakValueDictionary()
     )
     _pending_cpu_sinks: ClassVar[dict[tuple, dict[int, dict[str, torch.Tensor]]]] = {}
+    _sink_uploads: ClassVar[list[tuple[_EventLike, list[torch.Tensor]]]] = []
 
     @classmethod
     def prepare_cpu_offload(
@@ -2250,6 +2302,10 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
     @classmethod
     def reset_cache_state(cls) -> None:
         """Release cache allocations while retaining the live model's layers."""
+        for event, _ in cls._sink_uploads:
+            if not event.query():
+                event.synchronize()
+        cls._sink_uploads.clear()
         for impl in cls._all_impls:
             impl._release_cache_state()
         cls._shared_store_scratch.clear()

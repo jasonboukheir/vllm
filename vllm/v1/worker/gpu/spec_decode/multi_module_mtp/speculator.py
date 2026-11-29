@@ -249,9 +249,13 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 # Mirrors _prepare_inputs_kernel: reprefill max(rejected-1, 0)
                 # tokens within the existing query window.
                 lens = host.seq_lens[:num_reqs]
-                host = host.with_seq_lens(
-                    np.minimum(lens, host.accepted(input_batch.req_ids) + 1)
+                query_width = int(
+                    np.diff(input_batch.query_start_loc_np[: num_reqs + 1]).max()
                 )
+                host = host.for_draft(
+                    input_batch.req_ids, query_width, 1, self.max_model_len
+                )
+                host = host.with_seq_lens(np.minimum(lens, host.seq_lens + 1))
             draft_attn_metadata = self._build_attn_metadata(
                 kvarn_host=host,
                 num_reqs=num_reqs,

@@ -212,9 +212,14 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             and input_batch.kvarn_host is not None
             and not skip_attn
         ):
-            host = input_batch.kvarn_host
+            host = input_batch.kvarn_host.for_draft(
+                input_batch.req_ids,
+                1,
+                self.draft_prefill_extra_tokens + num_speculative_steps,
+                self.max_model_len,
+            )
             self.kvarn_decode_host = host.with_seq_lens(
-                host.accepted(input_batch.req_ids) + self.draft_prefill_extra_tokens
+                host.seq_lens + self.draft_prefill_extra_tokens
             )
 
         num_tokens_across_dp = (

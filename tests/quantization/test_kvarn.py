@@ -2449,6 +2449,167 @@ def test_kvarn_committed_lengths_follow_verification_and_request_generation():
     )
 
 
+@pytest.mark.parametrize("causal", [True, False], ids=["mtp", "dflash"])
+def test_speculative_draft_uses_device_lengths_while_sample_counts_are_pending(causal):
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNCommittedLengths, KVarNHostBatch
+
+    state = KVarNCommittedLengths()
+    event = Mock()
+    event.query.return_value = False
+    event.synchronize.side_effect = AssertionError(
+        "drafter waited despite stable tiles"
+    )
+    ids = ["a", "b"]
+    end = np.array([150, 81], dtype=np.int32)
+    state.record(
+        ids, end, np.array([126, 60]), np.array([4, 3]), np.array([-99, -99]), event
+    )
+    host = KVarNHostBatch(end, np.ones(2, dtype=bool), {}, state)
+    draft = host.for_draft(ids, query_width=3, advance=4, max_model_len=1024)
+    assert draft.device_lengths
+    assert event.query.call_count == 1
+    # Rejected counts and reordered requests land at different exact lengths.
+    # A zero-query graph row contributes neither ownership nor a virtual query.
+    draft = draft.with_seq_lens(draft.seq_lens + 1).padded(3)
+    assert draft.slice(0, 2, truncated=0).device_lengths
+    builder, _ = _make_kvarn_lifecycle_builder(set(), sinks=set(), pool_size=8)
+    try:
+        cam = _kvarn_lifecycle_common([[1, 2], [3], [0]], [149, 80, 0], [3, 3, 0])
+        cam.kvarn_page_lens_cpu = draft.seq_lens
+        cam.rows_with_slots_cpu = draft.rows_with_slots
+        cam.causal = causal
+        with patch(
+            "vllm.v1.attention.backends.kvarn_attn.split_decodes_and_prefills",
+            return_value=(2, 1, 6, 0),
+        ):
+            md = builder.build(0, cam)
+        assert md.seq_lens_cpu is None
+        assert md.fa_cu_seqlens_k.tolist() == [0, 149, 229, 229]
+        assert md.prefill_fa_cu_seqlens_k.tolist() == [0, 0]
+        assert md.vq_req.tolist() == [0, 0, 0, 1, 1, 1]
+        assert md.vq_seqlen.tolist() == (
+            [147, 148, 149, 78, 79, 80] if causal else [149] * 3 + [80] * 3
+        )
+        assert 0 not in builder._block_fill
+        assert builder._block_fill[2] < 128 and builder._block_fill[3] < 128
+    finally:
+        KVarNAttentionImpl.reset_process_state()
+
+
+@pytest.mark.parametrize("end,limit", [(130, 1024), (158, 159)])
+def test_draft_resolves_exactly_at_page_or_context_boundary(end, limit):
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNCommittedLengths, KVarNHostBatch
+
+    state = KVarNCommittedLengths()
+    counts = np.array([-99, -99])
+    event = Mock()
+    event.query.return_value = False
+    event.synchronize.side_effect = lambda: counts.__setitem__(slice(None), [1, 2])
+    ids = ["a", "b"]
+    ends = np.array([end, end])
+    state.record(ids, ends, np.zeros(2), np.array([4, 4]), counts, event)
+    batch = KVarNHostBatch(ends, np.ones(2, dtype=bool), {}, state)
+    draft = batch.for_draft(ids[::-1], 3, 2, limit)
+    assert not draft.device_lengths
+    assert draft.seq_lens.tolist() == [end - 2, end - 3]
+    event.synchronize.assert_called_once()
+    assert state.resolve(ids, ends).tolist() == [end - 3, end - 2]
+    event.synchronize.assert_called_once()
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["bf16-sync", "compact-or-async"])
+def test_async_output_only_waits_for_sample_counts_at_kvarn_tile_boundary(early):
+    from contextlib import nullcontext
+
+    from vllm.v1.worker.gpu import async_utils
+
+    timeline = []
+    stream = Mock()
+    model = SimpleNamespace(prompt_logprobs_dict={}, prompt_token_id_logprobs_dict={})
+    sampler = SimpleNamespace(
+        sampled_token_ids="tokens",
+        logprobs_tensors=None,
+        num_nans=None,
+        sampling_mask_tensors=None,
+    )
+    full = Mock()
+    full.record.side_effect = lambda _: timeline.append("full-ready")
+    counts = Mock()
+    counts.record.side_effect = lambda _: timeline.append("counts-ready")
+
+    def copy(value):
+        timeline.append(value)
+        return np.array([1])
+
+    with (
+        patch.object(async_utils.torch.cuda, "Event", side_effect=[full, counts]),
+        patch.object(async_utils, "stream", return_value=nullcontext()),
+        patch.object(async_utils, "async_copy_to_np", side_effect=copy),
+    ):
+        out = async_utils.AsyncOutput(
+            model, sampler, "counts", Mock(), stream, False, None, early
+        )
+    assert timeline == (
+        ["counts", "counts-ready", "tokens", "full-ready"]
+        if early
+        else ["tokens", "counts", "full-ready"]
+    )
+    assert out.sample_counts_event is (counts if early else None)
+    full.synchronize.assert_not_called()
+    counts.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "async_scheduling", [False, True], ids=["sync-dflash2", "async-mtp"]
+)
+def test_target_queues_gpu_work_before_consuming_verified_shadow(async_scheduling):
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNCommittedLengths
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    order = []
+    state = KVarNCommittedLengths()
+    event = Mock()
+    event.query.return_value = False
+    counts = np.array([-99])
+
+    def ready():
+        order.append("counts")
+        counts[0] = 1
+
+    event.synchronize.side_effect = ready
+    state.record(["a"], np.array([130]), np.array([64]), np.array([4]), counts, event)
+    tables = Mock()
+    tables.gather_block_tables.side_effect = lambda *a, **k: order.append("tables")
+    tables.compute_slot_mappings.side_effect = lambda *a, **k: order.append("slots")
+    tables.gather_host_tables.side_effect = lambda *a, **k: {0: np.array([[1], [0]])}
+    runner = SimpleNamespace(
+        pcp_manager=None,
+        kvarn_lengths=state,
+        block_tables=tables,
+        req_states=SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=Mock())),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+    )
+    batch = SimpleNamespace(
+        idx_mapping_np=np.array([0]),
+        idx_mapping=Mock(),
+        num_reqs=1,
+        num_reqs_after_padding=2,
+        num_computed_tokens_np=np.array([130 if async_scheduling else 127]),
+        num_tokens_after_padding=4,
+        req_ids=["a"],
+        positions=Mock(),
+        query_start_loc=Mock(),
+        query_start_loc_np=np.array([0, 2, 2]),
+    )
+    GPUModelRunner.prepare_attn(runner, batch)
+    assert order == (
+        ["tables", "slots", "counts"] if async_scheduling else ["tables", "slots"]
+    )
+    assert batch.kvarn_host.seq_lens.tolist() == [129, 0]
+    assert batch.kvarn_host.rows_with_slots.tolist() == [True, False]
+    assert tables.gather_host_tables.call_args.args[2].tolist() == [127]
+
+
 def test_kvarn_host_batch_slices_split_requests_and_pads_draft_rows():
     from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 
@@ -4345,6 +4506,57 @@ def test_cpu_reload_recycled_sink_restores_before_attention_reads():
         torch.testing.assert_close(impl._tail_V_pool[slot], expected_v)
         assert not KVarNAttentionImpl._pending_cpu_sinks[builder._group_key]
         assert impl.layer_name in builder._group_key
+    finally:
+        KVarNAttentionImpl.reset_process_state()
+
+
+def test_cpu_reload_pending_sink_survives_padding_and_retains_upload_storage():
+    import weakref
+
+    builder, resident, impl = _make_cpu_offload_lifecycle()
+    try:
+        with patch.object(KVarNAttentionImpl, "_batched_flush"):
+            payload = KVarNAttentionImpl.prepare_cpu_offload(builder._group_key, [3])[3]
+        high = 5000
+        KVarNAttentionImpl.prepare_cpu_reload(
+            builder._group_key, [3, 4, high], {high: payload}
+        )
+        pending = KVarNAttentionImpl._pending_cpu_sinks[builder._group_key]
+        source = weakref.ref(pending[high][impl.layer_name])
+        _run_kvarn_lifecycle_build(
+            builder, [[high]], [0], [0], num_decodes=0, flush_calls=[]
+        )
+        assert high in pending
+        event = Mock()
+        event.query.return_value = False
+        stream = Mock()
+        stream.record_event.return_value = event
+        module = Mock()
+        module.current_stream.return_value = stream
+        # Model a delayed DMA completion independently of driver timing. The
+        # tiny test lookup is intentionally shorter than the restored sink ID.
+        with (
+            patch.object(torch.Tensor, "is_pinned", return_value=True),
+            patch.object(torch, "get_device_module", return_value=module),
+        ):
+            _run_kvarn_lifecycle_build(
+                builder, [[high, 4, 5]], [257], [1], num_decodes=1, flush_calls=[]
+            )
+        assert high in resident and high not in pending
+        assert source() is not None
+        assert KVarNAttentionImpl._sink_uploads[0][0] is event
+        module.current_stream.assert_called_once_with(torch.device("cpu"))
+        _run_kvarn_lifecycle_build(
+            builder, [[high, 4, 5]], [258], [1], num_decodes=1, flush_calls=[]
+        )
+        assert source() is not None
+        event.synchronize.assert_not_called()
+        event.query.return_value = True
+        _run_kvarn_lifecycle_build(
+            builder, [[high, 4, 5]], [259], [1], num_decodes=1, flush_calls=[]
+        )
+        assert source() is None
+        event.synchronize.assert_not_called()
     finally:
         KVarNAttentionImpl.reset_process_state()
 

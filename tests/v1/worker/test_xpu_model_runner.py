@@ -16,8 +16,9 @@ from vllm.v1.worker.xpu_worker import (
 @pytest.mark.parametrize(
     ("cache_dtype", "initial", "expected_selection", "expected_deterministic"),
     [
-        ("kvarn_k4v4_g128_compact", False, False, False),
-        ("kvarn_mla_k4v4_g128", False, False, False),
+        ("kvarn_k4v4_g128_compact", False, True, True),
+        ("kvarn_mla_k4v4_g128", False, True, True),
+        ("kvarn_k4v2_g128_compact", False, True, True),
         ("auto", False, None, False),
         (None, False, None, False),
         ("auto", True, None, True),

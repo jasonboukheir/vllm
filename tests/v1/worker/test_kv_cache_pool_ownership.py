@@ -101,6 +101,8 @@ def test_fused_mamba_zero_preserves_padding_and_other_pool():
         "attention": SimpleNamespace(kv_cache=other),
     }
     zeroer = KVBlockZeroer(device, [], [], context, 3)
+    zeroer.zero_mamba_groups([(1, [2])])
+    assert torch.all(backing == 7)
     zeroer.bind_mamba_groups(_config(), context)
     zeroer.zero_mamba_groups([(1, [2, 2])])
     expected = torch.full_like(backing, 7)

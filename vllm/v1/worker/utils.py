@@ -142,6 +142,14 @@ class KVBlockZeroer:
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
         self.device = device
+        self._mamba_groups: dict[
+            int,
+            tuple[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None,
+                bool,
+                list[torch.Tensor],
+            ],
+        ] = {}
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None

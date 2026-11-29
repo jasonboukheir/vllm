@@ -1702,31 +1702,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
-        kvarn_host = None
-        if self.kvarn_lengths is not None:
-            if num_admitted_draft_tokens is not None:
-                # GPU budget allocation can redistribute verify tokens between
-                # rows. It is safe to correct only the host mirror here.
-                admitted = num_admitted_draft_tokens.wait()
-                counts = (
-                    num_scheduled_tokens_upper_bound
-                    - num_draft_tokens_per_req
-                    + admitted
-                )
-                query_start_loc_np = query_start_loc_np.copy()
-                np.cumsum(counts, out=query_start_loc_np[1 : num_reqs + 1])
-            starts = self.kvarn_lengths.resolve(req_ids, num_computed_tokens_np)
-            lens = np.zeros(num_reqs_padded, dtype=np.int32)
-            lens[:num_reqs] = starts + np.diff(query_start_loc_np[: num_reqs + 1])
-            kvarn_host = KVarNHostBatch(
-                lens,
-                np.pad(idx_mapping_np >= 0, (0, num_reqs_padded - num_reqs)),
-                self.block_tables.gather_host_tables(
-                    idx_mapping_np, num_reqs_padded, starts
-                ),
+        if self.kvarn_lengths is not None and num_admitted_draft_tokens is not None:
+            # GPU budget allocation can redistribute verify tokens between
+            # rows. It is safe to correct only the host mirror here.
+            admitted = num_admitted_draft_tokens.wait()
+            counts = (
+                num_scheduled_tokens_upper_bound - num_draft_tokens_per_req + admitted
             )
+            query_start_loc_np = query_start_loc_np.copy()
+            np.cumsum(counts, out=query_start_loc_np[1 : num_reqs + 1])
         input_batch = InputBatch(
-            kvarn_host=kvarn_host,
+            kvarn_host=None,
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
@@ -1792,6 +1778,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
         )
+        if self.kvarn_lengths is not None:
+            # Queue GPU table/slot work first. A synchronous scheduler already
+            # incorporated rejections into its cached-request update.
+            idx = input_batch.idx_mapping_np
+            starts = input_batch.num_computed_tokens_np
+            if self.scheduler_config.async_scheduling:
+                starts = self.kvarn_lengths.resolve(input_batch.req_ids, starts)
+            n = input_batch.num_reqs
+            padded = input_batch.num_reqs_after_padding
+            lens = np.zeros(padded, dtype=np.int32)
+            lens[:n] = starts + np.diff(input_batch.query_start_loc_np[: n + 1])
+            input_batch.kvarn_host = KVarNHostBatch(
+                lens,
+                np.pad(idx >= 0, (0, padded - n)),
+                self.block_tables.gather_host_tables(idx, padded, starts),
+            )
         return block_tables, slot_mappings
 
     def prepare_dummy_attn(
@@ -2452,6 +2454,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
+        track_kvarn_rejections = (
+            self.kvarn_lengths is not None
+            and input_batch.kvarn_host is not None
+            and self.speculator is not None
+            and (
+                self.scheduler_config.async_scheduling
+                or self.speculator.has_kvarn_draft
+            )
+        )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2461,13 +2472,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
+            early_sample_counts=track_kvarn_rejections,
         )
 
-        if (
-            self.kvarn_lengths is not None
-            and input_batch.kvarn_host is not None
-            and self.speculative_config is not None
-        ):
+        if track_kvarn_rejections:
+            assert self.kvarn_lengths is not None and input_batch.kvarn_host is not None
             # GPU post_update advances by query_len - num_rejected; the
             # synchronous scheduler will converge on the same value later.
             bonus = self.model_state.num_new_sampled_tokens_per_step
@@ -2487,7 +2496,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch.prefill_len_np,
                 logits_per_req,
                 async_output.num_sampled_tokens_np,
-                async_output.copy_event,
+                async_output.sample_counts_event,
             )
             input_batch.kvarn_host.committed = self.kvarn_lengths
 
