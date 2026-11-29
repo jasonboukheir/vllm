@@ -2860,10 +2860,10 @@ def test_kvarn_estimated_context_fits_concurrent_recurrent_reservation(
 
 
 @pytest.mark.parametrize("enable_caching", [False, True])
-@pytest.mark.parametrize("cpu_offload", [False, True])
+@pytest.mark.parametrize("offload_reserve", [None, "unspecified", 0, 1, 3, 40])
 @pytest.mark.parametrize("spare_checkpoints", [0, 1, 3, 4, 7])
 def test_kvarn_prefix_checkpoint_reserve_preserves_full_context(
-    enable_caching, cpu_offload, spare_checkpoints
+    enable_caching, offload_reserve, spare_checkpoints
 ):
     attention = new_kv_cache_spec(block_size=128)
     mamba = new_mamba_spec(
@@ -2892,9 +2892,16 @@ def test_kvarn_prefix_checkpoint_reserve_preserves_full_context(
             KVTransferConfig(
                 kv_connector="OffloadingConnector",
                 kv_role="kv_both",
-                kv_connector_extra_config={"spec_name": "IndependentCPUOffloadingSpec"},
+                kv_connector_extra_config={
+                    "spec_name": "IndependentCPUOffloadingSpec",
+                    **(
+                        {"recurrent_state_reserve_blocks": offload_reserve}
+                        if isinstance(offload_reserve, int)
+                        else {}
+                    ),
+                },
             )
-            if cpu_offload
+            if offload_reserve is not None
             else None
         ),
     )
@@ -2906,7 +2913,12 @@ def test_kvarn_prefix_checkpoint_reserve_preserves_full_context(
     allocation = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, available
     )
-    retained = min(4, spare_checkpoints) if enable_caching and not cpu_offload else 0
+    limit = (
+        4
+        if offload_reserve is None
+        else (offload_reserve if isinstance(offload_reserve, int) else 0)
+    )
+    retained = min(4, limit, spare_checkpoints) if enable_caching else 0
     assert allocation.num_blocks_for_group(1) == 17 + retained
     assert allocation.num_blocks_for_group(0) == 9 + 4 * (spare_checkpoints - retained)
     assert (allocation.num_blocks_for_group(0) - 1) * 128 >= 1024

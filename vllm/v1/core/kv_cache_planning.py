@@ -2254,10 +2254,24 @@ def _get_independent_kv_cache_config(
     )
     max_model_len = vllm_config.model_config.max_model_len
     override = getattr(vllm_config.cache_config, "num_gpu_blocks_override", None)
+    recurrent_reserve = max_num_seqs
+    if _uses_independent_cpu_offload(vllm_config):
+        # Completed Mamba states can remain referenced by in-flight host stores
+        # after their request moves on to its next state.
+        recurrent_reserve = (
+            vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "recurrent_state_reserve_blocks", 0
+            )
+        )
+        if type(recurrent_reserve) is not int or recurrent_reserve < 0:
+            raise ValueError(
+                "recurrent_state_reserve_blocks must be a nonnegative integer"
+            )
+        recurrent_reserve = min(recurrent_reserve, max_num_seqs)
     if (
         override is None
         and getattr(vllm_config.cache_config, "enable_prefix_caching", False)
-        and not _uses_independent_cpu_offload(vllm_config)
+        and recurrent_reserve
     ):
         checkpoint_groups = [
             group_id
@@ -2275,7 +2289,7 @@ def _get_independent_kv_cache_config(
             spare_bytes = max(
                 available_memory - reserved_bytes - min_attention_bytes, 0
             )
-            checkpoint_blocks = min(max_num_seqs, spare_bytes // checkpoint_bytes)
+            checkpoint_blocks = min(recurrent_reserve, spare_bytes // checkpoint_bytes)
             for group_id in checkpoint_groups:
                 pool_block_counts[group_id] += checkpoint_blocks
             reserved_bytes += checkpoint_blocks * checkpoint_bytes
