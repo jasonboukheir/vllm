@@ -187,6 +187,55 @@ def test_independent_host_roundtrip_preserves_group_pages_and_sink_bytes(
     platform.current_stream.return_value.synchronize.assert_not_called()
 
 
+@pytest.mark.parametrize("has_immutable_overload", [True, False])
+@pytest.mark.parametrize("order_kwargs", [{}, {"is_src_access_order_any": True}])
+def test_xpu_immutable_load_callable_accepts_both_worker_signatures(
+    monkeypatch: pytest.MonkeyPatch, has_immutable_overload, order_kwargs
+) -> None:
+    # Both registered XPU overloads have exactly three tensor arguments.
+    # Emulate the external driver with CPU data so the real selected Python
+    # wrapper and its older-provider fallback can run on any build host.
+    def legacy(src, dst, sizes):
+        dst[: sizes.item()].copy_(src[: sizes.item()])
+
+    def immutable(src, dst, sizes):
+        dst[: sizes.item()].copy_(src[: sizes.item()] + 1)
+
+    if has_immutable_overload:
+        monkeypatch.setattr(legacy, "immutable_src", immutable, raising=False)
+    monkeypatch.setattr(
+        torch.ops._C_cache_ops, "swap_blocks_batch", legacy, raising=False
+    )
+    monkeypatch.setattr(gpu_worker.current_platform, "is_xpu", lambda: True)
+
+    refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=512)]]
+    copy = gpu_worker._select_swap_blocks_fn(refs, gpu_to_cpu=False)
+    src = torch.tensor([17, 19, 23])
+    dst = torch.zeros_like(src)
+    copy(src, dst, torch.tensor(2), **order_kwargs)
+    expected = [18, 20, 0] if has_immutable_overload else [17, 19, 0]
+    assert dst.tolist() == expected
+
+
+@pytest.mark.parametrize("any_order", [False, True])
+def test_immutable_load_fallback_preserves_source_order(monkeypatch, any_order):
+    # A provider without XPU's immutable overload receives the original
+    # generic swap function's source-access-order argument.
+    def generic(src, dst, sizes, is_src_access_order_any):
+        dst.copy_(src + int(is_src_access_order_any))
+
+    monkeypatch.setattr(
+        torch.ops._C_cache_ops, "swap_blocks_batch", generic, raising=False
+    )
+    monkeypatch.setattr(ops.current_platform, "is_xpu", lambda: False)
+    src = torch.tensor([11])
+    dst = torch.zeros_like(src)
+    ops.swap_blocks_batch_immutable_src(
+        src, dst, torch.tensor([1]), is_src_access_order_any=any_order
+    )
+    assert dst.tolist() == [11 + int(any_order)]
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
 def test_rocm_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gpu_worker, "HAS_TRITON", True)
