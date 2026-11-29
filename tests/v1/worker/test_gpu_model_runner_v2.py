@@ -310,6 +310,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     runner = SimpleNamespace(
         max_model_len=max_model_len,
         is_encoder_decoder=False,
+        device=torch.device("cpu"),
         vllm_config=vllm_config,
         parallel_config=parallel_config,
         cache_config=SimpleNamespace(cache_dtype="auto"),
