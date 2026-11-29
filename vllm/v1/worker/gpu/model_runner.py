@@ -82,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_block_table_width,
+    iter_layer_specs,
 )
 from vllm.v1.outputs import (
     DraftTokenIds,
@@ -702,8 +703,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and self.pcp_manager is None
                 and self.dcp_size == 1
                 and not self.use_pp
-                and isinstance(layer_spec, AttentionSpec)
-                and layer_spec.kv_quant_mode.is_kvarn
+                and any(
+                    isinstance(layer, AttentionSpec) and layer.kv_quant_mode.is_kvarn
+                    for layer in iter_layer_specs(spec)
+                )
             ):
                 cpu_mirror_groups.add(group_id)
             slot_mapping_enabled.append(layer_spec.uses_slot_mapping)

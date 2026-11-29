@@ -83,7 +83,10 @@ class KVarNCommittedLengths:
             previous = self.starts.get(req_id)
             if previous is not None:
                 base, samples, row = previous
-                starts[i] = base if samples is None else base + samples.get(row)
+                if samples is not None:
+                    base += samples.get(row)
+                    self.starts[req_id] = (base, None, 0)
+                starts[i] = base
         return starts
 
     def record(

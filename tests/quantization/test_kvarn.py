@@ -2352,16 +2352,22 @@ def test_pure_qlen1_batch_requires_only_single_token_decodes(override, expected)
     assert _is_pure_qlen1_batch(**values) is expected
 
 
-def test_batched_kvarn_host_metadata_uses_no_device_scalars():
-    from vllm.config import VllmConfig
+@pytest.mark.parametrize("hybrid", [False, True], ids=["default", "hybrid"])
+def test_batched_kvarn_host_metadata_uses_no_device_scalars(tmp_path, hybrid):
+    from transformers import Qwen2Config
+
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.kv_cache_interface import (
         FullAttentionSpec,
         KVCacheConfig,
         KVCacheGroupSpec,
         get_kv_quant_mode,
     )
-    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     from vllm.v1.worker.utils import AttentionGroup
 
     layers = ["model.layers.42.self_attn"]
@@ -2374,9 +2380,28 @@ def test_batched_kvarn_host_metadata_uses_no_device_scalars():
     )
     cache = KVCacheConfig(32, [], [KVCacheGroupSpec(layers, spec)])
     group = AttentionGroup(KVarNAttentionBackend, layers, spec, 0)
-    group.create_metadata_builders(VllmConfig(), torch.device("cpu"))
-    offsets = torch.arange(4, dtype=torch.int32)
-    snapshot = KVarNHostBatch(
+    # Only the model geometry is required to initialize the V2 model state.
+    Qwen2Config(
+        architectures=["Qwen2ForCausalLM"],
+        num_hidden_layers=1,
+        hidden_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        intermediate_size=512,
+        max_position_embeddings=512,
+    ).save_pretrained(tmp_path)
+    cfg = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    )
+    cpu = torch.device("cpu")
+    state_cls = MambaHybridModelState if hybrid else DefaultModelState
+    state = state_cls(cfg, torch.nn.Module(), None, cpu)
+    group.create_metadata_builders(cfg, cpu)
+    batch = InputBatch.make_dummy(3, 3, InputBuffers(3, 3, cpu))
+    batch.seq_lens = batch.seq_lens.to("meta")
+    batch.query_start_loc = batch.query_start_loc.to("meta")
+    batch.seq_lens_cpu_upper_bound = torch.tensor([132, 4, 4])
+    batch.kvarn_host = KVarNHostBatch(
         np.array([129, 1, 1], dtype=np.int32),
         np.array([True, True, False]),
         {0: np.array([[11, 12], [13, 0], [14, 0]], dtype=np.int32)},
@@ -2384,20 +2409,13 @@ def test_batched_kvarn_host_metadata_uses_no_device_scalars():
     try:
         # Meta tensors cannot service item(), tolist(), or transfers to CPU.
         # The last two rows distinguish a real first token from masked padding.
-        result = build_attn_metadata(
-            attn_groups=[[group]],
-            num_reqs=3,
-            num_tokens=3,
-            query_start_loc_gpu=offsets.to("meta"),
-            query_start_loc_cpu=offsets,
-            max_query_len=1,
-            seq_lens=torch.empty(3, device="meta", dtype=torch.int32),
-            max_seq_len=132,
-            block_tables=[torch.empty((3, 2), device="meta", dtype=torch.int32)],
+        result = state.prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            block_tables=(torch.empty((3, 2), device="meta", dtype=torch.int32),),
             slot_mappings=torch.empty((1, 3), device="meta", dtype=torch.int64),
+            attn_groups=[[group]],
             kv_cache_config=cache,
-            seq_lens_cpu_upper_bound=torch.tensor([132, 4, 4]),
-            kvarn_host=snapshot,
         )
         assert result[layers[0]].seq_lens_cpu == [129, 1, 1]
     finally:
@@ -4453,6 +4471,7 @@ def test_kvarn_metadata_stage_waits_before_reuse_and_uses_fresh_events(
     class FakeEvent:
         def __init__(self, generation):
             self.generation = generation
+            self.complete = False
             self.records = 0
             self.synchronizes = 0
 
@@ -4460,8 +4479,12 @@ def test_kvarn_metadata_stage_waits_before_reuse_and_uses_fresh_events(
             assert actual_stream is stream
             self.records += 1
 
+        def query(self):
+            return self.complete
+
         def synchronize(self):
             self.synchronizes += 1
+            self.complete = True
 
     events: list[FakeEvent] = []
 
@@ -4494,8 +4517,10 @@ def test_kvarn_metadata_stage_waits_before_reuse_and_uses_fresh_events(
     assert first.records == replacement.records == 1
     assert second.synchronizes == 0
 
+    second.complete = True
+    assert ring.acquire() == 1
     ring.drain()
-    assert second.synchronizes == 1
+    assert second.synchronizes == 0
     assert replacement.synchronizes == 1
 
 

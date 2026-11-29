@@ -776,6 +776,8 @@ def _rotate_kvarn_kv_into_scratch(
 class _EventLike(Protocol):
     def record(self, stream: torch.Stream) -> None: ...
 
+    def query(self) -> bool: ...
+
     def synchronize(self) -> None: ...
 
 
@@ -793,7 +795,7 @@ class _KVarNMetadataStageRing:
         stage = self._index % self.depth
         self._index += 1
         event = self._events[stage]
-        if event is not None:
+        if event is not None and not event.query():
             event.synchronize()
         return stage
 
@@ -809,7 +811,7 @@ class _KVarNMetadataStageRing:
     def drain(self) -> None:
         """Wait for every staged source before replacing its backing tensor."""
         for event in self._events:
-            if event is not None:
+            if event is not None and not event.query():
                 event.synchronize()
         self._events = [None] * self.depth
 
