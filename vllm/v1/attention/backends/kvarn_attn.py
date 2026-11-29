@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization.kvarn.config import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -479,6 +480,7 @@ def _reconcile_kvarn_sink_ownership(
     blocks_needed: set[int],
     row0_set: set[int],
     is_sink_t: torch.Tensor,
+    changed_sinks: dict[int, bool] | None = None,
 ) -> bool:
     """Remove stale sink roles when block IDs are reused without an idle step."""
     mutated = False
@@ -490,8 +492,23 @@ def _reconcile_kvarn_sink_ownership(
         sinks.discard(bid)
         mutated = True
         if bid < is_sink_t.shape[0]:
-            is_sink_t[bid] = False
+            if changed_sinks is None:
+                is_sink_t[bid] = False
+            else:
+                changed_sinks[bid] = False
     return mutated
+
+
+def _publish_kvarn_lookup(
+    lookup: torch.Tensor, changes: dict[int, int] | dict[int, bool]
+) -> None:
+    """Apply each final ownership value once after all flushes are enqueued."""
+    if changes:
+        ids = async_tensor_h2d(list(changes), device=lookup.device, dtype=torch.int64)
+        values = async_tensor_h2d(
+            list(changes.values()), device=lookup.device, dtype=lookup.dtype
+        )
+        lookup.index_copy_(0, ids, values)
 
 
 def _kvarn_prefill_fp16_window_blocks() -> int:
@@ -1198,10 +1215,11 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             cam, decode_threshold=self.reorder_batch_threshold
         )
-        # Snapshot exact lengths once per builder, rather than once per layer.
+        # The V2 XPU runner mirrors the lengths used by prepare_pos_seq_lens.
         # The CPU upper bound may include rejected speculative tokens and must
         # never decide which tiles are safe to quantize permanently.
-        seq_lens_cpu = cam.seq_lens.tolist()
+        exact = getattr(cam, "seq_lens_cpu_exact", None)
+        seq_lens_cpu = (exact if exact is not None else cam.seq_lens).tolist()
         # Per-request query length this step (already on CPU; no extra sync).
         # query_len > 1 for prefill chunks and for speculative-decode verify
         # steps (MTP / draft). Used by flush detection to compute the COMMITTED
@@ -1216,12 +1234,19 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
         # MTP masks proposals past the context ceiling with slot=-1 and
         # seq_len=1. They perform no cache writes and must not reset the sink's
         # fill count or reclaim the request's still-readable resident pages.
-        # Inspect device slots only for these rare one-token candidate rows.
+        # Single-device V2 provides row validity alongside the exact lengths.
+        rows_with_slots = getattr(cam, "rows_with_slots_cpu", None)
         padded_rows: set[int] = set()
         query_start = 0
         for row_idx, (sl, q_len) in enumerate(zip(seq_lens_cpu, query_lens_cpu)):
-            if sl == 1 and q_len == 1 and cam.slot_mapping[query_start].item() < 0:
-                padded_rows.add(row_idx)
+            if sl == 1 and q_len == 1:
+                has_slot = (
+                    rows_with_slots[row_idx]
+                    if rows_with_slots is not None
+                    else cam.slot_mapping[query_start].item() >= 0
+                )
+                if not has_slot:
+                    padded_rows.add(row_idx)
             query_start += q_len
         # block_table as a numpy 2-D array (C-backed, lazy element access) rather
         # than .tolist(): the full B×max_blocks nested-list build was ~7 ms/step
@@ -1318,6 +1343,8 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                 device, num_blocks_hint=max(blocks_needed, default=0) + 1
             )
             mkey = (device, gk)
+            changed_slots: dict[int, int] = {}
+            changed_sinks: dict[int, bool] = {}
             b2s_t = KVarNAttentionImpl._block_to_slot_t_per_device[mkey]
             is_sink_t = KVarNAttentionImpl._is_sink_t_per_device[mkey]
             dict_map = KVarNAttentionImpl._block_to_slot_dict[gk]
@@ -1432,7 +1459,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     restore_sinks[s0] = pending
                     self._block_fill[s0] = GROUP
                     sinks.add(s0)
-                    is_sink_t[s0] = True
+                    changed_sinks[s0] = True
                     KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                 if s0 in sinks:
                     blocks_needed.add(s0)  # live/retired sink keeps its slot
@@ -1440,7 +1467,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     sinks.add(s0)
                     KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                     if s0 < is_sink_t.shape[0]:
-                        is_sink_t[s0] = True
+                        changed_sinks[s0] = True
 
             # Un-retire any retired block named this step: a prefix-cache hit
             # re-adopting a retired sink (its fp16 data is intact and byte-
@@ -1458,6 +1485,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                 blocks_needed,
                 row0_set,
                 is_sink_t,
+                changed_sinks,
             ):
                 KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
 
@@ -1587,7 +1615,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     sinks.discard(bid)
                     KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                     if bid < is_sink_t.shape[0]:
-                        is_sink_t[bid] = False
+                        changed_sinks[bid] = False
 
             # Trigger the flush on every layer's pool. Each impl quantises its
             # own pool[slot] into its own kv_cache (ref cached on first
@@ -1614,7 +1642,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                         free_slots.append(slot)
                         KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                         if bid < b2s_t.shape[0]:
-                            b2s_t[bid] = -1
+                            changed_slots[bid] = -1
 
             # Free the discarded (partial, never-cacheable) blocks' slots.
             for bid in discard_ids:
@@ -1623,7 +1651,7 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                 free_slots.append(slot)
                 KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                 if bid < b2s_t.shape[0]:
-                    b2s_t[bid] = -1
+                    changed_slots[bid] = -1
 
             # (3) Allocate slots for any new block_ids (sinks + new tails).
             for bid in blocks_needed:
@@ -1649,9 +1677,9 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                             sinks.discard(old)
                             KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                         if old < is_sink_t.shape[0]:
-                            is_sink_t[old] = False
+                            changed_sinks[old] = False
                         if old < b2s_t.shape[0]:
-                            b2s_t[old] = -1
+                            changed_slots[old] = -1
                         if old_slot is not None:
                             free_slots.append(old_slot)
                     if not free_slots:
@@ -1663,10 +1691,13 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     dict_map[bid] = slot
                     KVarNAttentionImpl._bump_allocator_lifecycle_epoch(gk)
                     if bid < b2s_t.shape[0]:
-                        b2s_t[bid] = slot
+                        changed_slots[bid] = slot
                     KVarNAttentionImpl._max_known_block_id[gk] = max(
                         KVarNAttentionImpl._max_known_block_id.get(gk, 0), bid
                     )
+
+            _publish_kvarn_lookup(b2s_t, changed_slots)
+            _publish_kvarn_lookup(is_sink_t, changed_sinks)
 
             # Restore only sinks adopted by this batch, after reclaim creates
             # space. Pending/canceled loads never occupy GPU tail-pool slots.
@@ -1679,8 +1710,9 @@ class KVarNMetadataBuilder(AttentionMetadataBuilder[KVarNMetadata]):
                     v = impl._tail_V_pool[slot]
                     n = k.numel()
                     values = payload.view(torch.float16)
-                    k.copy_(values[:n].view_as(k))
-                    v.copy_(values[n:].view_as(v))
+                    non_blocking = payload.is_pinned()
+                    k.copy_(values[:n].view_as(k), non_blocking=non_blocking)
+                    v.copy_(values[n:].view_as(v), non_blocking=non_blocking)
 
             for bid in blocks_needed:
                 pending_restores.pop(bid, None)
@@ -1950,11 +1982,8 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
     # `kvarn_decode_attention`. Sharing across all impl instances (one set
     # per device) avoids 28× memory waste on the per-layer attention.
     # Lazily allocated by `_ensure_pool` on the first non-capture call.
-    _shared_q_fp32_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
-    _shared_q_rot_fp32_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
+    _shared_store_scratch: ClassVar[dict[tuple, tuple[torch.Tensor, torch.Tensor]]] = {}
     _shared_q_rot_fp16_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
-    _shared_out_rot_fp32_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
-    _shared_output_fp32_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
     _shared_fused_out_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
     _shared_native_output_fp16_buf: ClassVar[dict[torch.device, torch.Tensor]] = {}
     # Optional native Xe2 split-K scratch. The class-level owner keeps the
@@ -2024,7 +2053,11 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
 
     @classmethod
     def prepare_cpu_offload(
-        cls, layer_names: Sequence[str], block_ids: Sequence[int]
+        cls,
+        layer_names: Sequence[str],
+        block_ids: Sequence[int],
+        *,
+        sink_buffers: dict[int, torch.Tensor] | None = None,
     ) -> dict[int, torch.Tensor]:
         """Materialize committed pages and snapshot their resident FP16 sinks.
 
@@ -2060,7 +2093,16 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         layer_bytes = [2 + 2 * impl._tail_K_pool[0].numel() * 2 for impl in impls]
         result = {}
         for bid in sink_ids:
-            payload = torch.zeros(sum(layer_bytes), dtype=torch.uint8, device="cpu")
+            if sink_buffers is None:
+                payload = torch.zeros(sum(layer_bytes), dtype=torch.uint8, device="cpu")
+            elif bid in sink_buffers:
+                payload = sink_buffers[bid]
+                if payload.numel() != sum(layer_bytes):
+                    raise ValueError("Incorrect KVarN sink buffer size")
+                payload.zero_()
+            else:
+                continue
+            nonblocking = sink_buffers is not None and payload.is_pinned()
             offset = 0
             for impl, size in zip(impls, layer_bytes):
                 gk = impl._group_key
@@ -2069,8 +2111,12 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
                     payload[offset] = 1
                     k = impl._tail_K_pool[slot].view(torch.uint8).flatten()
                     v = impl._tail_V_pool[slot].view(torch.uint8).flatten()
-                    payload[offset + 2 : offset + 2 + k.numel()].copy_(k)
-                    payload[offset + 2 + k.numel() : offset + size].copy_(v)
+                    payload[offset + 2 : offset + 2 + k.numel()].copy_(
+                        k, non_blocking=nonblocking
+                    )
+                    payload[offset + 2 + k.numel() : offset + size].copy_(
+                        v, non_blocking=nonblocking
+                    )
                 offset += size
             result[bid] = payload
         return result
@@ -2118,7 +2164,9 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         for bid, raw in sink_payloads.items():
             if bid not in bids:
                 raise ValueError("KVarN sink payload has no destination page")
-            payload = raw.to(device="cpu", dtype=torch.uint8).contiguous().clone()
+            raw = raw.to(device="cpu", dtype=torch.uint8).contiguous()
+            payload = torch.empty_like(raw, pin_memory=raw.is_pinned())
+            payload.copy_(raw)
             expected = sum(2 + 4 * impl._tail_K_pool[0].numel() for impl in impls)
             if payload.numel() != expected:
                 raise ValueError("Invalid KVarN sink payload size")
@@ -2179,11 +2227,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             "_k_rot_scratch",
             "_v_rot_scratch",
             "_kv_cache_ref",
-            "_q_fp32_buf",
-            "_q_rot_fp32_buf",
             "_q_rot_fp16_buf",
-            "_out_rot_fp32_buf",
-            "_output_fp32_buf",
             "_fused_out_buf",
             "_native_output_fp16_buf",
             "_native_decode_scratch",
@@ -2206,11 +2250,8 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         """Release cache allocations while retaining the live model's layers."""
         for impl in cls._all_impls:
             impl._release_cache_state()
-        cls._shared_q_fp32_buf.clear()
-        cls._shared_q_rot_fp32_buf.clear()
+        cls._shared_store_scratch.clear()
         cls._shared_q_rot_fp16_buf.clear()
-        cls._shared_out_rot_fp32_buf.clear()
-        cls._shared_output_fp32_buf.clear()
         cls._shared_fused_out_buf.clear()
         cls._shared_native_output_fp16_buf.clear()
         cls._shared_native_decode_scratch.clear()
@@ -2375,6 +2416,27 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             for key in _KVARN_CACHED_PREFILL_MATERIALIZER_COUNTER_KEYS
         }
 
+    def _store_rotation_scratch(self, device: torch.device):
+        # Each stream is a separate scratch owner. An asynchronous writer on
+        # another stream must never overwrite the inputs of a pending scatter.
+        stream = (
+            torch.get_device_module(device).current_stream(device)
+            if device.type != "cpu"
+            else None
+        )
+        shape = (
+            max(self._max_num_batched_tokens, 1),
+            self.num_kv_heads,
+            self.kvarn_config.head_dim,
+        )
+        key = (device, stream, *shape[1:])
+        buffers = type(self)._shared_store_scratch.get(key)
+        if buffers is None or buffers[0].size(0) < shape[0]:
+            k = torch.empty(shape, dtype=torch.float16, device=device)
+            buffers = (k, torch.empty_like(k))
+            type(self)._shared_store_scratch[key] = buffers
+        return buffers
+
     @classmethod
     def _ensure_shared_q_output_scratch(
         cls,
@@ -2385,11 +2447,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
     ) -> None:
         """Create or atomically grow the shared Q/output buffers."""
         existing = (
-            cls._shared_q_fp32_buf.get(bkey),
-            cls._shared_q_rot_fp32_buf.get(bkey),
             cls._shared_q_rot_fp16_buf.get(bkey),
-            cls._shared_out_rot_fp32_buf.get(bkey),
-            cls._shared_output_fp32_buf.get(bkey),
             cls._shared_fused_out_buf.get(bkey),
             cls._shared_native_output_fp16_buf.get(bkey),
         )
@@ -2399,20 +2457,12 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # Finish every allocation before publishing any replacement. If one
         # allocation raises, callers continue to see the complete old set.
         replacements = (
-            torch.empty(q_rows, head_dim, dtype=torch.float32, device=device),
-            torch.empty(q_rows, head_dim, dtype=torch.float32, device=device),
             torch.empty(q_rows, head_dim, dtype=torch.float16, device=device),
-            torch.empty(q_rows, head_dim, dtype=torch.float32, device=device),
-            torch.empty(q_rows, head_dim, dtype=torch.float32, device=device),
             torch.empty(q_rows, head_dim, dtype=torch.float16, device=device),
             torch.empty(q_rows, head_dim, dtype=torch.float16, device=device),
         )
         (
-            cls._shared_q_fp32_buf[bkey],
-            cls._shared_q_rot_fp32_buf[bkey],
             cls._shared_q_rot_fp16_buf[bkey],
-            cls._shared_out_rot_fp32_buf[bkey],
-            cls._shared_output_fp32_buf[bkey],
             cls._shared_fused_out_buf[bkey],
             cls._shared_native_output_fp16_buf[bkey],
         ) = replacements
@@ -2650,11 +2700,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # Stage 5.a Step 7 — decode scratch. These instance attrs are
         # bound by `_ensure_pool` to per-device class-shared tensors so all
         # 28 attention layers reuse a single set of buffers.
-        self._q_fp32_buf: torch.Tensor | None = None
-        self._q_rot_fp32_buf: torch.Tensor | None = None
         self._q_rot_fp16_buf: torch.Tensor | None = None
-        self._out_rot_fp32_buf: torch.Tensor | None = None
-        self._output_fp32_buf: torch.Tensor | None = None
         self._fused_out_buf: torch.Tensor | None = None
         self._native_output_fp16_buf: torch.Tensor | None = None
         self._native_decode_scratch: (
@@ -2890,18 +2936,17 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
 
         bkey = (device, self.kvarn_config.head_dim, self.num_kv_heads)
         shared_bindings = (
-            (self._q_fp32_buf, cls._shared_q_fp32_buf),
-            (self._q_rot_fp32_buf, cls._shared_q_rot_fp32_buf),
             (self._q_rot_fp16_buf, cls._shared_q_rot_fp16_buf),
-            (self._out_rot_fp32_buf, cls._shared_out_rot_fp32_buf),
-            (self._output_fp32_buf, cls._shared_output_fp32_buf),
             (self._fused_out_buf, cls._shared_fused_out_buf),
             (self._native_output_fp16_buf, cls._shared_native_output_fp16_buf),
-            (self._mid_o_buf, cls._shared_mid_o_buf),
-            (self._mid_lse_buf, cls._shared_mid_lse_buf),
             (self._fa_K_buf, cls._shared_fa_K_buf),
             (self._fa_V_buf, cls._shared_fa_V_buf),
         )
+        if device.type != "xpu" or not self._kvarn_dpas_layout:
+            shared_bindings += (
+                (self._mid_o_buf, cls._shared_mid_o_buf),
+                (self._mid_lse_buf, cls._shared_mid_lse_buf),
+            )
         if any(
             bound is None or bound is not mapping.get(bkey)
             for bound, mapping in shared_bindings
@@ -3149,27 +3194,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             self._warm_decode_kernels(device)
             cls._kernel_warmed.add(dec_key)
 
-        # Store-side rotation scratch.
-        store_rows = max(self._max_num_batched_tokens, 1)
-        store_shape = (store_rows, self.num_kv_heads, cfg.head_dim)
-        if (
-            not isinstance(self._k_rot_scratch, torch.Tensor)
-            or not isinstance(self._v_rot_scratch, torch.Tensor)
-            or self._k_rot_scratch.device != device
-            or self._v_rot_scratch.device != device
-            or self._k_rot_scratch.shape != store_shape
-            or self._v_rot_scratch.shape != store_shape
-        ):
-            new_k_rot = torch.empty(
-                store_rows,
-                self.num_kv_heads,
-                cfg.head_dim,
-                dtype=torch.float16,
-                device=device,
-            )
-            new_v_rot = torch.empty_like(new_k_rot)
-            self._k_rot_scratch = new_k_rot
-            self._v_rot_scratch = new_v_rot
+        self._k_rot_scratch, self._v_rot_scratch = self._store_rotation_scratch(device)
         # Decode scratch sized from vllm_config, SHARED across all impl
         # instances on this device (one set per device).
         D = cfg.head_dim
@@ -3259,35 +3284,37 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # overflow a smaller buffer; the driver additionally falls back to the
         # single-stage kernel if N ever exceeds the buffer rows (defensive —
         # e.g. an oversized padded dummy batch).
-        _splits = adaptive_num_kv_splits(
-            (self._max_model_len + cfg.group - 1) // cfg.group
-        )
-        # Rows are bounded by the split-K REGIME, not max_num_seqs: the driver
-        # only takes split-K when B*Hk <= sm_count (otherwise the single-stage
-        # kernel runs), so the most rows it can ever index is (sm_count//Hk)*Hq
-        # = sm_count*Q_PER_KV, independent of max_num_seqs. Sizing to
-        # max_num_seqs*Hq over-reserved this fp32 partial buffer ~10-20x at high
-        # concurrency, where it competes directly with the int4 KV cache. The
-        # driver still falls back to single-stage if N ever exceeds these rows
-        # (defensive), and split-K is never disabled for a batch it would take
-        # (B*Hk<=sm_count => N=B*Hq <= (sm_count//Hk)*Hq).
-        compute_units = num_compute_units(device.index or 0)
-        mid_rows = max((compute_units // max(Hk, 1)) * Hq, Hq, 1)
-        _ex_mid = cls._shared_mid_o_buf.get(bkey)
-        if (
-            _ex_mid is None
-            or _ex_mid.shape[0] < mid_rows
-            or _ex_mid.shape[1] != _splits
-        ):
-            new_mid_o = torch.empty(
-                mid_rows, _splits, D, dtype=torch.float32, device=device
+        use_triton_partials = not (self._kvarn_dpas_layout and device.type == "xpu")
+        if use_triton_partials:
+            _splits = adaptive_num_kv_splits(
+                (self._max_model_len + cfg.group - 1) // cfg.group
             )
-            new_mid_lse = torch.empty(
-                mid_rows, _splits, dtype=torch.float32, device=device
-            )
-            cls._shared_mid_o_buf[bkey] = new_mid_o
-            cls._shared_mid_lse_buf[bkey] = new_mid_lse
-            cls._mark_pool_shared_changed(bkey)
+            # Rows are bounded by the split-K REGIME, not max_num_seqs: the driver
+            # only takes split-K when B*Hk <= sm_count (otherwise the single-stage
+            # kernel runs), so the most rows it can ever index is (sm_count//Hk)*Hq
+            # = sm_count*Q_PER_KV, independent of max_num_seqs. Sizing to
+            # max_num_seqs*Hq over-reserved this fp32 partial buffer ~10-20x at high
+            # concurrency, where it competes directly with the int4 KV cache. The
+            # driver still falls back to single-stage if N ever exceeds these rows
+            # (defensive), and split-K is never disabled for a batch it would take
+            # (B*Hk<=sm_count => N=B*Hq <= (sm_count//Hk)*Hq).
+            compute_units = num_compute_units(device.index or 0)
+            mid_rows = max((compute_units // max(Hk, 1)) * Hq, Hq, 1)
+            _ex_mid = cls._shared_mid_o_buf.get(bkey)
+            if (
+                _ex_mid is None
+                or _ex_mid.shape[0] < mid_rows
+                or _ex_mid.shape[1] != _splits
+            ):
+                new_mid_o = torch.empty(
+                    mid_rows, _splits, D, dtype=torch.float32, device=device
+                )
+                new_mid_lse = torch.empty(
+                    mid_rows, _splits, dtype=torch.float32, device=device
+                )
+                cls._shared_mid_o_buf[bkey] = new_mid_o
+                cls._shared_mid_lse_buf[bkey] = new_mid_lse
+                cls._mark_pool_shared_changed(bkey)
         if (
             bkey not in cls._shared_fa_K_buf
             or cls._shared_fa_K_buf[bkey].shape[0] < fa_rows
@@ -3298,11 +3325,7 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             cls._shared_fa_V_buf[bkey] = new_fa_v
             cls._mark_pool_shared_changed(bkey)
         # Mirror to instance attrs for fast access by the decode driver.
-        self._q_fp32_buf = cls._shared_q_fp32_buf[bkey]
-        self._q_rot_fp32_buf = cls._shared_q_rot_fp32_buf[bkey]
         self._q_rot_fp16_buf = cls._shared_q_rot_fp16_buf[bkey]
-        self._out_rot_fp32_buf = cls._shared_out_rot_fp32_buf[bkey]
-        self._output_fp32_buf = cls._shared_output_fp32_buf[bkey]
         self._fused_out_buf = cls._shared_fused_out_buf[bkey]
         self._native_output_fp16_buf = cls._shared_native_output_fp16_buf[bkey]
         self._native_decode_scratch = (
@@ -3310,8 +3333,10 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
             if native_key is not None
             else None
         )
-        self._mid_o_buf = cls._shared_mid_o_buf[bkey]
-        self._mid_lse_buf = cls._shared_mid_lse_buf[bkey]
+        self._mid_o_buf = cls._shared_mid_o_buf[bkey] if use_triton_partials else None
+        self._mid_lse_buf = (
+            cls._shared_mid_lse_buf[bkey] if use_triton_partials else None
+        )
         self._fa_K_buf = cls._shared_fa_K_buf[bkey]
         self._fa_V_buf = cls._shared_fa_V_buf[bkey]
         self._pool_ready_key = mkey
@@ -4395,7 +4420,13 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         if (
             self._kvarn_prefill_store_variant != KVARN_PREFILL_STORE_HADAMARD_SCATTER
             or slot_mapping.ndim != 1
-            or not _is_pure_kvarn_prefill_step(attn_metadata, slot_mapping.shape[0])
+            or attn_metadata is None
+            or not getattr(attn_metadata, "is_prefill", False)
+            or attn_metadata.max_query_len <= 1
+            or not 0
+            <= getattr(attn_metadata, "num_decode_tokens", -1)
+            < attn_metadata.num_actual_tokens
+            or not 1 < attn_metadata.num_actual_tokens <= slot_mapping.shape[0]
         ):
             return False
 
@@ -4623,8 +4654,9 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         v_view = value[:N].view(N, Hk, D)
 
         # Rotate via the cached fp16 Hadamard into bounded scratch views.
-        k_rot = self._k_rot_scratch[:N]
-        v_rot = self._v_rot_scratch[:N]
+        store_k, store_v = self._store_rotation_scratch(device)
+        k_rot = store_k[:N]
+        v_rot = store_v[:N]
         _rotate_kvarn_kv_into_scratch(
             k_view,
             v_view,
@@ -4999,6 +5031,11 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         # capture).
         if attn_metadata.max_query_len > 1:
             return self._cached_multiquery_path(q, kv_cache, attn_metadata)
+
+        if q.shape[0] > _KVARN_NATIVE_MAX_BATCH and self._kvarn_dpas_layout:
+            # The native ABI bounds each launch. The input Q is still in its
+            # original frame, so each chunk can rotate into scratch from row 0.
+            return self._native_verify_path(q, kv_cache, attn_metadata, output)
 
         # q shape: [num_decode_tokens, num_heads, head_dim]
         # num_decode_tokens == B (one token per request)
@@ -5544,10 +5581,14 @@ class KVarNAttentionImpl(AttentionImpl["KVarNMetadata"]):
         return out
 
     def _native_verify_path(
-        self, q: torch.Tensor, kv_cache: torch.Tensor, md: KVarNMetadata
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        md: KVarNMetadata,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode bounded chunks and copy results before shared scratch is reused."""
-        out = torch.empty_like(q)
+        out = torch.empty_like(q) if output is None else output
         for start in range(0, md.num_actual_tokens, _KVARN_NATIVE_MAX_BATCH):
             end = min(start + _KVARN_NATIVE_MAX_BATCH, md.num_actual_tokens)
             count = end - start

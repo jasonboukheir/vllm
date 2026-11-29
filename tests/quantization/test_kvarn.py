@@ -149,11 +149,7 @@ def test_kvarn_xpu_decode_uses_only_qualified_native_configuration():
 
 def _shared_q_output_maps():
     return (
-        KVarNAttentionImpl._shared_q_fp32_buf,
-        KVarNAttentionImpl._shared_q_rot_fp32_buf,
         KVarNAttentionImpl._shared_q_rot_fp16_buf,
-        KVarNAttentionImpl._shared_out_rot_fp32_buf,
-        KVarNAttentionImpl._shared_output_fp32_buf,
         KVarNAttentionImpl._shared_fused_out_buf,
         KVarNAttentionImpl._shared_native_output_fp16_buf,
     )
@@ -545,6 +541,46 @@ def test_native_verify_ragged_rows_and_chunk_scratch(query_lengths, monkeypatch)
     assert launches == ([12, 4] if starts[-1] == 16 else [starts[-1]])
     assert md.query_start_loc.tolist() == starts and md.seq_lens.tolist() == lengths
     assert md.native_verify_metadata is None
+
+
+@pytest.mark.parametrize("rows", [13, 25])
+@pytest.mark.parametrize("direct_output", [True, False])
+def test_oversize_native_decode_preserves_all_rows(rows, direct_output, monkeypatch):
+    import vllm.v1.attention.backends.kvarn_attn as backend
+
+    impl = object.__new__(KVarNAttentionImpl)
+    impl._kvarn_dpas_layout = True
+    impl.scale, impl.kvarn_config = 1.0, None
+    monkeypatch.setattr(impl, "_hadamard", lambda device: None)
+    scratch = torch.empty(12, 1, 1)
+
+    def native(*, query, md, query_rotation_precomputed, **kwargs):
+        assert not query_rotation_precomputed
+        count = len(query)
+        assert count <= 12
+        scratch[:count, 0, 0] = query[:, 0, 0] + md.seq_lens + md.block_table[:, 0]
+        return scratch[:count]
+
+    monkeypatch.setattr(backend, "kvarn_decode_attention", native)
+    q = torch.arange(rows).float().view(rows, 1, 1)
+    md = KVarNMetadata(
+        seq_lens=torch.arange(17, 17 + rows, dtype=torch.int32),
+        slot_mapping=torch.arange(rows),
+        block_table=torch.arange(rows * 2, dtype=torch.int32).view(rows, 2),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32),
+        num_actual_tokens=rows,
+        num_decodes=rows,
+        num_decode_tokens=rows,
+        max_query_len=1,
+        max_seq_len=17 + rows,
+    )
+    out = torch.full_like(q, float("nan")) if direct_output else None
+    actual = impl._decode_path(q, None, md, output=out, query_rotation_precomputed=True)
+    if direct_output:
+        assert actual is out
+    torch.testing.assert_close(
+        actual[:, 0, 0], q[:, 0, 0] + md.seq_lens + md.block_table[:, 0]
+    )
 
 
 def _cached_prefill_metadata() -> SimpleNamespace:
@@ -984,6 +1020,11 @@ def test_native_prefill_scatter_eligibility_fails_closed(
         kvarn_attn, "kvarn_native_prefill_store_supported", lambda **_: True
     )
 
+    assert impl._native_prefill_scatter_eligible(layer, key, value, slots, metadata)
+    metadata.num_decodes = metadata.num_decode_tokens = 1
+    assert impl._native_prefill_scatter_eligible(layer, key, value, slots, metadata)
+    metadata.num_actual_tokens = 3
+    slots[-1] = -1
     assert impl._native_prefill_scatter_eligible(layer, key, value, slots, metadata)
     impl._kvarn_prefill_store_variant = "reference"
     assert not impl._native_prefill_scatter_eligible(layer, key, value, slots, metadata)
@@ -2311,6 +2352,139 @@ def test_pure_qlen1_batch_requires_only_single_token_decodes(override, expected)
     assert _is_pure_qlen1_batch(**values) is expected
 
 
+def test_batched_kvarn_host_metadata_uses_no_device_scalars():
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        get_kv_quant_mode,
+    )
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
+    from vllm.v1.worker.utils import AttentionGroup
+
+    layers = ["model.layers.42.self_attn"]
+    spec = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float16,
+        kv_quant_mode=get_kv_quant_mode("kvarn_k4v4_g128_compact"),
+    )
+    cache = KVCacheConfig(32, [], [KVCacheGroupSpec(layers, spec)])
+    group = AttentionGroup(KVarNAttentionBackend, layers, spec, 0)
+    group.create_metadata_builders(VllmConfig(), torch.device("cpu"))
+    offsets = torch.arange(4, dtype=torch.int32)
+    snapshot = KVarNHostBatch(
+        np.array([129, 1, 1], dtype=np.int32),
+        np.array([True, True, False]),
+        {0: np.array([[11, 12], [13, 0], [14, 0]], dtype=np.int32)},
+    )
+    try:
+        # Meta tensors cannot service item(), tolist(), or transfers to CPU.
+        # The last two rows distinguish a real first token from masked padding.
+        result = build_attn_metadata(
+            attn_groups=[[group]],
+            num_reqs=3,
+            num_tokens=3,
+            query_start_loc_gpu=offsets.to("meta"),
+            query_start_loc_cpu=offsets,
+            max_query_len=1,
+            seq_lens=torch.empty(3, device="meta", dtype=torch.int32),
+            max_seq_len=132,
+            block_tables=[torch.empty((3, 2), device="meta", dtype=torch.int32)],
+            slot_mappings=torch.empty((1, 3), device="meta", dtype=torch.int64),
+            kv_cache_config=cache,
+            seq_lens_cpu_upper_bound=torch.tensor([132, 4, 4]),
+            kvarn_host=snapshot,
+        )
+        assert result[layers[0]].seq_lens_cpu == [129, 1, 1]
+    finally:
+        KVarNAttentionImpl.reset_process_state()
+
+
+def test_kvarn_committed_lengths_follow_verification_and_request_generation():
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNCommittedLengths
+
+    state = KVarNCommittedLengths()
+    req_ids = ["verify", "chunk", "single", "accepted", "final"]
+    state.record(
+        req_ids,
+        seq_lens=np.array([129, 54, 78, 262, 14], dtype=np.int32),
+        prefill_lens=np.array([127, 120, 16, 64, 14], dtype=np.int32),
+        num_logits=np.array([4, 1, 1, 3, 2], dtype=np.int32),
+        sampled=np.array([1, 0, 1, 3, 1], dtype=np.int32),
+        event=torch.Event("cpu"),
+    )
+    # The scheduler issued its next optimistic batch before seeing rejection.
+    # The 128-token tile just filled by verify is still mutable at length 126.
+    np.testing.assert_array_equal(
+        state.resolve(req_ids[::-1], np.array([14, 262, 78, 54, 129])),
+        [13, 262, 78, 54, 126],
+    )
+    state.remove("verify")
+    # Resumption can reuse the same ID at an earlier prefix in another slot.
+    np.testing.assert_array_equal(
+        state.resolve(["new", "verify", "single"], np.array([0, 64, 80])),
+        [0, 64, 78],
+    )
+
+
+def test_kvarn_host_batch_slices_split_requests_and_pads_draft_rows():
+    from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
+
+    base = KVarNHostBatch(
+        np.array([256, 44, 83], dtype=np.int32),
+        np.ones(3, dtype=np.bool_),
+        {2: np.arange(9, dtype=np.int32).reshape(3, 3)},
+    )
+    head = base.slice(0, 2, truncated=3)
+    tail = base.slice(1, 3, truncated=0)
+    np.testing.assert_array_equal(head.seq_lens, [256, 41])
+    np.testing.assert_array_equal(tail.seq_lens, [44, 83])
+    padded = tail.with_seq_lens(np.array([42, 80])).padded(4)
+    np.testing.assert_array_equal(padded.seq_lens, [42, 80, 0, 0])
+    np.testing.assert_array_equal(padded.rows_with_slots, [True, True, False, False])
+    np.testing.assert_array_equal(
+        padded.block_tables[2], [[3, 4, 5], [6, 7, 8], [0, 0, 0], [0, 0, 0]]
+    )
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU runner buffers")
+def test_kvarn_runner_block_mirror_tracks_slot_reuse_and_window_eviction():
+    from vllm.v1.worker.gpu.block_table import BlockTables
+
+    table = BlockTables(
+        [128, 64],
+        3,
+        16,
+        [8, 8],
+        torch.device("xpu"),
+        cpu_mirror_groups={0, 1},
+        sliding_window_reach=[0, 64],
+    )
+    table.append_block_ids(0, ([11, 12, 13], [31, 32, 33]), overwrite=True)
+    table.append_block_ids(1, ([21, 22], [41, 42]), overwrite=True)
+    table.apply_staged_writes()
+    # Shorter overwrite on slot 0 must discard stale trailing columns.
+    table.append_block_ids(0, ([81], [51]), overwrite=True)
+    table.append_block_ids(1, ([23], [43]), overwrite=False)
+    idx = np.array([1, 0], dtype=np.int32)
+    starts = np.array([130, 0], dtype=np.int32)
+    forward = table.gather_host_tables(idx, 3, starts)
+    np.testing.assert_array_equal(forward[0], [[21, 22, 23], [81, 0, 0], [0, 0, 0]])
+    np.testing.assert_array_equal(forward[1], [[0, 42, 43], [51, 0, 0], [0, 0, 0]])
+    table.apply_staged_writes()
+    gpu = table.gather_block_tables(
+        torch.from_numpy(idx).to("xpu"),
+        num_reqs_padded=3,
+        num_computed_tokens=torch.tensor([0, 130, 0], dtype=torch.int32, device="xpu"),
+    )
+    for group in range(2):
+        np.testing.assert_array_equal(gpu[group][:, :3].cpu().numpy(), forward[group])
+
+
 def test_kvarn_block_table_prefers_runner_cpu_mirror():
     class DeviceTable:
         def cpu(self):
@@ -2962,15 +3136,7 @@ def test_shared_q_output_scratch_grows_as_one_complete_set():
         KVarNAttentionImpl._ensure_shared_q_output_scratch(bkey, 8, 8, device)
         grown = tuple(mapping[bkey] for mapping in _shared_q_output_maps())
         assert all(buffer.shape == (8, 8) for buffer in grown)
-        assert tuple(buffer.dtype for buffer in grown) == (
-            torch.float32,
-            torch.float32,
-            torch.float16,
-            torch.float32,
-            torch.float32,
-            torch.float16,
-            torch.float16,
-        )
+        assert all(buffer.dtype == torch.float16 for buffer in grown)
         assert all(new is not old for new, old in zip(grown, first, strict=True))
 
         real_empty = torch.empty
@@ -3035,11 +3201,7 @@ def _epoch_ready_pool_impl():
     impl._block_lookup_size = 2048
 
     attr_maps = (
-        ("_q_fp32_buf", KVarNAttentionImpl._shared_q_fp32_buf),
-        ("_q_rot_fp32_buf", KVarNAttentionImpl._shared_q_rot_fp32_buf),
         ("_q_rot_fp16_buf", KVarNAttentionImpl._shared_q_rot_fp16_buf),
-        ("_out_rot_fp32_buf", KVarNAttentionImpl._shared_out_rot_fp32_buf),
-        ("_output_fp32_buf", KVarNAttentionImpl._shared_output_fp32_buf),
         ("_fused_out_buf", KVarNAttentionImpl._shared_fused_out_buf),
         (
             "_native_output_fp16_buf",
@@ -3120,11 +3282,7 @@ def test_pool_initialized_fast_path_is_group_capacity_and_binding_safe():
         impl._block_lookup_size = 2048
 
         attr_maps = (
-            ("_q_fp32_buf", KVarNAttentionImpl._shared_q_fp32_buf),
-            ("_q_rot_fp32_buf", KVarNAttentionImpl._shared_q_rot_fp32_buf),
             ("_q_rot_fp16_buf", KVarNAttentionImpl._shared_q_rot_fp16_buf),
-            ("_out_rot_fp32_buf", KVarNAttentionImpl._shared_out_rot_fp32_buf),
-            ("_output_fp32_buf", KVarNAttentionImpl._shared_output_fp32_buf),
             ("_fused_out_buf", KVarNAttentionImpl._shared_fused_out_buf),
             (
                 "_native_output_fp16_buf",

@@ -10,6 +10,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -128,8 +129,10 @@ class InputBatch:
     prefill_runs_as_decode_np: np.ndarray | None = None
 
     # [num_reqs] admitted draft counts in flight to the host. Set only under
-    # adaptive verification with batch-sharded sampling, when the budget binds.
+    # adaptive verification when KVarN or batch-sharded sampling needs exact counts.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
+
+    kvarn_host: KVarNHostBatch | None = None
 
     @classmethod
     def make_dummy(
@@ -279,6 +282,14 @@ def set_dummy_context(
             % group_capacity
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+        host = input_batch.kvarn_host
+        if host is not None and group_id in host.block_tables:
+            host.block_tables[group_id][:num_reqs, :num_blocks] = (
+                np.arange(num_reqs * num_blocks, dtype=np.int32).reshape(
+                    num_reqs, num_blocks
+                )
+                % group_capacity
+            )
 
 
 @triton.jit

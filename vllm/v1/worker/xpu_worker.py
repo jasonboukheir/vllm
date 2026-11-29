@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.determinism.request_stable_linear import (
@@ -25,16 +26,22 @@ logger = init_logger(__name__)
 
 
 def _configure_kvarn_onednn_determinism(cache_dtype: str | None) -> bool | None:
-    """Enable the qualified deterministic oneDNN policy for KVarN."""
+    """Honor the process determinism settings and optional KVarN ablation."""
     if not isinstance(cache_dtype, str) or not cache_dtype.startswith("kvarn_"):
         return None
 
-    deterministic = True
-    source = "release-default"
-
-    # KVarN requires repeatable model projections as well as repeatable cache
-    # operations. oneDNN may otherwise select global split-K XPU matmuls whose
-    # floating-point accumulation order varies between identical requests.
+    value = os.getenv("KVARN_ONEDNN_DETERMINISTIC")
+    if value not in (None, "0", "1"):
+        raise ValueError("KVARN_ONEDNN_DETERMINISTIC must be 0 or 1")
+    if envs.VLLM_BATCH_INVARIANT or torch.are_deterministic_algorithms_enabled():
+        deterministic = True
+        source = "batch-invariant-or-global"
+    elif value is not None:
+        deterministic = value == "1"
+        source = "KVARN_ONEDNN_DETERMINISTIC"
+    else:
+        deterministic = torch.backends.mkldnn.deterministic
+        source = "torch-default"
     torch.backends.mkldnn.deterministic = deterministic
     logger.info_once(
         "[KVARN_FACTORY] selected_onednn_deterministic=%s; selector_source=%s; "

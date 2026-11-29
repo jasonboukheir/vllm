@@ -63,6 +63,7 @@ def _zero_kv_blocks_kernel(
     seg_page_sizes_ptr,
     block_ids_ptr,
     BLOCK_SIZE: tl.constexpr,
+    BYTE_SEGMENTS: tl.constexpr = False,
 ):
     """Zero KV cache blocks across all segments in a single launch.
 
@@ -92,7 +93,7 @@ def _zero_kv_blocks_kernel(
         return
     block_id = tl.load(block_ids_ptr + block_index)
     seg_addr = tl.load(seg_addrs_ptr + seg_index)
-    ptr = tl.cast(seg_addr, tl.pointer_type(tl.int32))
+    ptr = tl.cast(seg_addr, tl.pointer_type(tl.uint8 if BYTE_SEGMENTS else tl.int32))
     block_offset = block_id.to(tl.int64) * block_stride_el.to(tl.int64)
     cols = chunk_offset + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     tl.store(
@@ -252,24 +253,11 @@ class KVBlockZeroer:
             return
 
         def make_meta(indices: Sequence[int]):
-            page_sizes = [seg_page_sizes[index] for index in indices]
-            max_page_size_el = max(page_sizes)
-            blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
-            return (
-                torch.tensor(
-                    [seg_addrs[index] for index in indices],
-                    dtype=torch.uint64,
-                    device=self.device,
-                ),
-                torch.tensor(
-                    [seg_block_strides[index] for index in indices],
-                    dtype=torch.int64,
-                    device=self.device,
-                ),
-                torch.tensor(page_sizes, dtype=torch.int64, device=self.device),
-                (max_page_size_el + blk_size - 1) // blk_size,
-                blk_size,
-                len(indices),
+            return self._segment_metadata(
+                [
+                    (seg_addrs[i], seg_block_strides[i], seg_page_sizes[i])
+                    for i in indices
+                ]
             )
 
         all_indices = list(range(len(seg_addrs)))
@@ -283,10 +271,82 @@ class KVBlockZeroer:
                 ]
             )
 
+    def _segment_metadata(self, segments):
+        addresses, strides, sizes = zip(*segments)
+        max_size = max(sizes)
+        tile = min(1 << (max_size - 1).bit_length(), 1024)
+        return (
+            torch.tensor(addresses, dtype=torch.uint64, device=self.device),
+            torch.tensor(strides, dtype=torch.int64, device=self.device),
+            torch.tensor(sizes, dtype=torch.int64, device=self.device),
+            (max_size + tile - 1) // tile,
+            tile,
+            len(segments),
+        )
+
+    def bind_mamba_groups(self, config: KVCacheConfig, context: Mapping) -> None:
+        """Build group-local state segments after cache allocation or rebinding."""
+        self._mamba_groups = {}
+        for group_id, group in enumerate(config.kv_cache_groups):
+            if not isinstance(group.kv_cache_spec, MambaSpec):
+                continue
+            segments = set()
+            strided = []
+            for name in group.layer_names:
+                entry = context[name].kv_cache
+                states = entry if isinstance(entry, (list, tuple)) else (entry,)
+                for state in states:
+                    if not state.numel():
+                        continue
+                    # Permuted dense rows and block-row padding are both valid.
+                    row = state[0]
+                    span = 1
+                    for stride, size in sorted(zip(row.stride(), row.shape)):
+                        if size > 1:
+                            if stride != span:
+                                break
+                            span *= size
+                    if span != row.numel():
+                        strided.append(state)
+                        continue
+                    el = state.element_size()
+                    segments.add((state.data_ptr(), state.stride(0) * el, span * el))
+            byte_units = any(
+                stride % 4 or size % 4 or addr % 4 for addr, stride, size in segments
+            )
+            unit = 1 if byte_units else 4
+            meta = (
+                self._segment_metadata(
+                    [
+                        (addr, stride // unit, size // unit)
+                        for addr, stride, size in sorted(segments)
+                    ]
+                )
+                if segments
+                else None
+            )
+            self._mamba_groups[group_id] = (meta, byte_units, strided)
+
+    def zero_mamba_groups(
+        self, blocks_by_group: Sequence[tuple[int, list[int]]]
+    ) -> None:
+        for group_id, ids in blocks_by_group:
+            if not ids or group_id not in self._mamba_groups:
+                continue
+            meta, byte_units, strided = self._mamba_groups[group_id]
+            block_ids = sorted(set(ids))
+            if meta is not None:
+                self._zero_with_meta(meta, block_ids, byte_units)
+            if strided:
+                idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+                for state in strided:
+                    state.index_fill_(0, idx, 0)
+
     def _zero_with_meta(
         self,
         meta: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int],
         block_ids: list[int],
+        byte_units: bool = False,
     ) -> None:
         if not block_ids:
             return
@@ -307,6 +367,7 @@ class KVBlockZeroer:
             seg_page_sizes,
             idx,
             BLOCK_SIZE=blk_size,
+            **({"BYTE_SEGMENTS": True} if byte_units else {}),
         )
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
@@ -454,8 +515,16 @@ class AttentionGroup:
     ) -> CommonAttentionMetadata:
         if self.kernel_block_size is None:
             return common_attn_metadata
+        cpu_table = common_attn_metadata.block_table_cpu
+        if cpu_table is not None:
+            ratio = self.kv_cache_spec.block_size // self.kernel_block_size
+            stride = self.kernel_block_stride or ratio
+            cpu_table = (
+                cpu_table[:, :, None] * stride + np.arange(ratio, dtype=np.int32)
+            ).reshape(cpu_table.shape[0], cpu_table.shape[1] * ratio)
         return replace(
             common_attn_metadata,
+            block_table_cpu=cpu_table,
             block_table_tensor=self.map_to_kernel_block_table(
                 common_attn_metadata.block_table_tensor, ubatch_idx
             ),

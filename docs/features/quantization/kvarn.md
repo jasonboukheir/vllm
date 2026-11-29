@@ -66,10 +66,16 @@ the checkpoint's training block size does not require seven runtime proposals.
 Use the paired packaging release's exact drafter revision and measured results;
 source configuration acceptance alone does not establish quality or speed.
 
+Single-token batches above twelve rows use successive native decoder launches with bounded scratch.
+On XPU, KVarN inherits PyTorch's oneDNN deterministic setting. Set
+`KVARN_ONEDNN_DETERMINISTIC=1` to request deterministic primitives or
+`KVARN_ONEDNN_DETERMINISTIC=0` to allow oneDNN to select its fastest implementation.
+Global deterministic algorithms and batch-invariant execution take precedence.
+
 Hybrid prefix caching uses independent attention/recurrent block pools. The
 `IndependentCPUOffloadingSpec` connector can retain prefixes in a bounded RAM
-byte pool. Pending saves are fenced before GPU pages are reused, and synchronous
-restores complete before KVarN metadata claims those pages.
+byte pool. The worker queues packed pages and resident sinks on the model stream.
+Each job has a completion event. GPU page reuse and expedited restores wait for their owning jobs.
 RAM offload stores complete committed pages in their packed representation and
 preserves the resident FP16 sink when present. It does not snapshot the recent
 non-sink FP16 window: restored history uses packed pages until newly computed

@@ -16,8 +16,8 @@ from vllm.v1.worker.xpu_worker import (
 @pytest.mark.parametrize(
     ("cache_dtype", "initial", "expected_selection", "expected_deterministic"),
     [
-        ("kvarn_k4v4_g128_compact", False, True, True),
-        ("kvarn_mla_k4v4_g128", False, True, True),
+        ("kvarn_k4v4_g128_compact", False, False, False),
+        ("kvarn_mla_k4v4_g128", False, False, False),
         ("auto", False, None, False),
         (None, False, None, False),
         ("auto", True, None, True),
@@ -41,10 +41,24 @@ def test_configure_kvarn_onednn_determinism_safe_default(
         torch.backends.mkldnn.deterministic = previous
 
 
+def test_kvarn_onednn_opt_out_and_invalid_policy(monkeypatch):
+    previous = torch.backends.mkldnn.deterministic
+    cache_dtype = "kvarn_k4v2_g128_compact"
+    try:
+        torch.backends.mkldnn.deterministic = True
+        monkeypatch.setenv("KVARN_ONEDNN_DETERMINISTIC", "0")
+        assert _configure_kvarn_onednn_determinism(cache_dtype) is False
+        monkeypatch.setenv("KVARN_ONEDNN_DETERMINISTIC", "invalid")
+        with pytest.raises(ValueError, match="must be 0 or 1"):
+            _configure_kvarn_onednn_determinism(cache_dtype)
+    finally:
+        torch.backends.mkldnn.deterministic = previous
+
+
 def test_configure_kvarn_onednn_determinism_logs_factory_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("KVARN_ONEDNN_DETERMINISTIC", raising=False)
+    monkeypatch.setenv("KVARN_ONEDNN_DETERMINISTIC", "1")
     calls: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
         "vllm.v1.worker.xpu_worker.logger.info_once",
@@ -63,7 +77,7 @@ def test_configure_kvarn_onednn_determinism_logs_factory_selection(
                 "selector_source=%s; immutable for engine lifetime"
             ),
             "true",
-            "release-default",
+            "KVARN_ONEDNN_DETERMINISTIC",
         )
     ]
 

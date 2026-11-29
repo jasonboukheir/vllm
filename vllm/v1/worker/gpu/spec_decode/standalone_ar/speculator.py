@@ -38,6 +38,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     slots) via a Triton kernel; steps 1..k-1 are single-token decode steps.
     """
 
+    draft_prefill_extra_tokens = 1
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -408,7 +410,13 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 num_tokens,
                 out=self.expanded_slot_mappings,
             )
+            host = input_batch.kvarn_host if self.has_kvarn_draft else None
+            if host is not None:
+                host = host.with_seq_lens(
+                    (host.seq_lens[:num_reqs] + 1).clip(max=self.max_model_len)
+                )
             prefill_attn_md = self._build_attn_metadata(
+                kvarn_host=host,
                 num_reqs=num_reqs,
                 batch_desc=prefill_batch_desc,
                 query_start_loc_np=query_start_loc_cpu,

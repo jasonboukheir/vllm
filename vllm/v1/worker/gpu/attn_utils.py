@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import (
@@ -496,6 +497,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    kvarn_host: KVarNHostBatch | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -545,6 +547,12 @@ def build_attn_metadata(
                 logits_indices_padded=fast_prefill.logits_indices_padded,
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
+            )
+        if kvarn_host is not None and i in kvarn_host.block_tables:
+            common_attn_metadata_extra_kwargs.update(
+                block_table_cpu=kvarn_host.block_tables[i][:num_reqs],
+                seq_lens_cpu_exact=kvarn_host.seq_lens[:num_reqs],
+                rows_with_slots_cpu=kvarn_host.rows_with_slots[:num_reqs],
             )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,

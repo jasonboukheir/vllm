@@ -626,7 +626,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         # the metadata update is captured in the graph, and we can skip the full
         # build below.
         if not (is_full_cudagraph and self.supports_decode_metadata_update):
+            host = input_batch.kvarn_host if self.has_kvarn_draft else None
+            if host is not None:
+                lens = host.accepted(input_batch.req_ids) + self.num_query_per_req
+                host = host.with_seq_lens(lens.clip(max=self.max_model_len))
             draft_attn_metadata = self._build_uniform_attn_metadata(
+                kvarn_host=host,
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 num_query_per_req=self.num_query_per_req,

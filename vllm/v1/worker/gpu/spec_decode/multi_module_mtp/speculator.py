@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -243,7 +244,16 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             slot_mappings = build_slot_mappings_by_layer(
                 slot_mappings_tensor, self.kv_cache_config
             )
+            host = input_batch.kvarn_host if self.has_kvarn_draft else None
+            if host is not None:
+                # Mirrors _prepare_inputs_kernel: reprefill max(rejected-1, 0)
+                # tokens within the existing query window.
+                lens = host.seq_lens[:num_reqs]
+                host = host.with_seq_lens(
+                    np.minimum(lens, host.accepted(input_batch.req_ids) + 1)
+                )
             draft_attn_metadata = self._build_attn_metadata(
+                kvarn_host=host,
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 query_start_loc_np=input_batch.query_start_loc_np,

@@ -76,6 +76,7 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     MambaSpec,
     SlidingWindowSpec,
@@ -144,6 +145,7 @@ from vllm.v1.worker.gpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNCommittedLengths, KVarNHostBatch
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
     create_lora_capture_hook,
@@ -199,7 +201,6 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
     prepare_kernel_block_sizes,
-    zero_mamba_block_ids,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
@@ -217,6 +218,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        self.kvarn_lengths: KVarNCommittedLengths | None = None
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
@@ -688,12 +690,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         slot_mapping_enabled = []
         dcp_sharded = []
         sliding_window_reach = []
-        for kv_cache_group in kv_cache_config.kv_cache_groups:
+        cpu_mirror_groups: set[int] = set()
+        for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
             spec = kv_cache_group.kv_cache_spec
             block_sizes.append(spec.block_size)
             layer_spec = (
                 spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
             )
+            if (
+                self.device.type == "xpu"
+                and self.pcp_manager is None
+                and self.dcp_size == 1
+                and not self.use_pp
+                and isinstance(layer_spec, AttentionSpec)
+                and layer_spec.kv_quant_mode.is_kvarn
+            ):
+                cpu_mirror_groups.add(group_id)
             slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
             dcp_sharded.append(spec.dcp_sharded)
             sliding_window_reach.append(
@@ -747,6 +759,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
         # no confidence head, so it holds the effective value.
+        self.kvarn_lengths = KVarNCommittedLengths() if cpu_mirror_groups else None
         self.adaptive_verification = maybe_create_adaptive_verification_manager(
             enable_adaptive_verification=getattr(
                 self.speculator, "enable_adaptive_verification", False
@@ -759,7 +772,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             vllm_config=self.vllm_config,
             target_layer_names=target_attn_layer_names,
             additional_attn_cg_support=additional_attn_cg_support,
-            copy_admitted_drafts_to_host=self.batch_sharder is not None,
+            copy_admitted_drafts_to_host=self.batch_sharder is not None
+            or bool(cpu_mirror_groups),
         )
 
         self.block_tables = BlockTables(
@@ -769,6 +783,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
             slot_mapping_enabled=slot_mapping_enabled,
+            cpu_mirror_groups=cpu_mirror_groups,
             dcp_sharded=dcp_sharded,
             sliding_window_reach=sliding_window_reach,
             cp_size=self.dcp_size,
@@ -924,15 +939,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # padding can read it, so initialize attention and recurrent storage
         # once before warmup rather than treating a new request as ownership.
         self.kv_block_zeroer.zero_block_ids([0])
-        zero_mamba_block_ids(
-            self.kv_cache_config,
-            self.compilation_config.static_forward_context,
+        self.kv_block_zeroer.bind_mamba_groups(
+            self.kv_cache_config, self.compilation_config.static_forward_context
+        )
+        self.kv_block_zeroer.zero_mamba_groups(
             [
                 (group_id, [0])
                 for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
                 if isinstance(group.kv_cache_spec, MambaSpec)
             ],
-            self.device,
         )
 
     @torch.inference_mode()
@@ -1290,6 +1305,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
         self.draft_tokens_handler.discard(req_id)
+        if self.kvarn_lengths is not None:
+            self.kvarn_lengths.remove(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
@@ -1418,11 +1435,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output.new_block_ids_to_zero
             )
         if scheduler_output.new_mamba_block_ids_to_zero:
-            zero_mamba_block_ids(
-                self.kv_cache_config,
-                self.compilation_config.static_forward_context,
-                scheduler_output.new_mamba_block_ids_to_zero,
-                self.device,
+            assert self.kv_block_zeroer is not None
+            self.kv_block_zeroer.zero_mamba_groups(
+                scheduler_output.new_mamba_block_ids_to_zero
             )
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
@@ -1684,7 +1699,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
+        kvarn_host = None
+        if self.kvarn_lengths is not None:
+            if num_admitted_draft_tokens is not None:
+                # GPU budget allocation can redistribute verify tokens between
+                # rows. It is safe to correct only the host mirror here.
+                admitted = num_admitted_draft_tokens.wait()
+                counts = (
+                    num_scheduled_tokens_upper_bound
+                    - num_draft_tokens_per_req
+                    + admitted
+                )
+                query_start_loc_np = query_start_loc_np.copy()
+                np.cumsum(counts, out=query_start_loc_np[1 : num_reqs + 1])
+            starts = self.kvarn_lengths.resolve(req_ids, num_computed_tokens_np)
+            lens = np.zeros(num_reqs_padded, dtype=np.int32)
+            lens[:num_reqs] = starts + np.diff(query_start_loc_np[: num_reqs + 1])
+            kvarn_host = KVarNHostBatch(
+                lens,
+                np.pad(idx_mapping_np >= 0, (0, num_reqs_padded - num_reqs)),
+                self.block_tables.gather_host_tables(
+                    idx_mapping_np, num_reqs_padded, starts
+                ),
+            )
         input_batch = InputBatch(
+            kvarn_host=kvarn_host,
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
@@ -1757,6 +1796,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         block_table_provider = self.pcp_manager or self.block_tables
         block_tables = block_table_provider.get_dummy_block_tables(input_batch.num_reqs)
+        if self.kvarn_lengths is not None:
+            num_reqs = input_batch.num_reqs
+            tables = {}
+            for i in self.block_tables.host_tables:
+                tables[i] = np.zeros(tuple(block_tables[i].shape), dtype=np.int32)
+                if valid_state_slots:
+                    tables[i][:, 0] = np.arange(1, num_reqs + 1)
+            input_batch.kvarn_host = KVarNHostBatch(
+                input_batch.seq_lens_cpu_upper_bound.numpy(),
+                np.zeros(num_reqs, dtype=np.bool_),
+                tables,
+            )
         if valid_state_slots:
             state_slots = torch.arange(
                 1, input_batch.num_reqs + 1, dtype=torch.int32, device=self.device
@@ -2408,6 +2459,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
         )
+
+        if (
+            self.kvarn_lengths is not None
+            and input_batch.kvarn_host is not None
+            and self.speculative_config is not None
+        ):
+            # GPU post_update advances by query_len - num_rejected; the
+            # synchronous scheduler will converge on the same value later.
+            bonus = self.model_state.num_new_sampled_tokens_per_step
+            logits_per_req = np.full(input_batch.num_reqs, bonus, dtype=np.int32)
+            if input_batch.num_draft_tokens_per_req is not None:
+                counts = np.diff(
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                )
+                ordinary = (
+                    input_batch.num_scheduled_tokens
+                    - input_batch.num_draft_tokens_per_req
+                )
+                logits_per_req += counts - ordinary
+            self.kvarn_lengths.record(
+                input_batch.req_ids,
+                input_batch.kvarn_host.seq_lens,
+                input_batch.prefill_len_np,
+                logits_per_req,
+                async_output.num_sampled_tokens_np,
+                async_output.copy_event,
+            )
+            input_batch.kvarn_host.committed = self.kvarn_lengths
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
         defer_kv_finalize = self.speculator is not None

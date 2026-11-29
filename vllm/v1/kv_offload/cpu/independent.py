@@ -3,6 +3,7 @@
 """CPU prefix storage for the single-device KVarN hybrid serving profile."""
 
 import time
+from dataclasses import dataclass
 
 import torch
 
@@ -63,13 +64,15 @@ class IndependentCPUOffloadingSpec(OffloadingSpec):
         return self._worker
 
 
-class IndependentCPUOffloadingWorker(OffloadingWorker):
-    """Copy byte ranges at a scheduler fence using the existing batched DMA op.
+@dataclass
+class _PendingTransfer:
+    event: torch.Event
+    start: float
+    size: int
 
-    Transfers complete before returning. This keeps KVarN's mutable FP16
-    side buffers ordered with main-cache copies and metadata construction.
-    The connector still handles admission, reuse, eviction and cache metrics.
-    """
+
+class IndependentCPUOffloadingWorker(OffloadingWorker):
+    """Queue page and sink transfers on the producer stream and fence by job ID."""
 
     def __init__(
         self, config: OffloadingConfig, caches: CanonicalKVCaches, capacity: int
@@ -78,7 +81,7 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
         self.host = torch.empty(
             capacity, dtype=torch.uint8, device="cpu", pin_memory=True
         )
-        self.finished: list[TransferResult] = []
+        self.pending: dict[int, _PendingTransfer] = {}
         self.group_capacities = []
         for group, refs in zip(config.groups, caches.group_data_refs):
             size = sum(ref.page_size_bytes for ref in refs)
@@ -94,8 +97,21 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
     def _transfer(
         self, job_id: int, gpu: DevicePointers, host: HostPages, store: bool
     ) -> bool:
+        try:
+            return self._queue_transfer(job_id, gpu, host, store)
+        except Exception:
+            # Earlier copies may already hold raw pointers into cache pages.
+            # Fence them before the scheduler can release a failed job.
+            current_platform.current_stream().synchronize()
+            raise
+
+    def _queue_transfer(
+        self, job_id: int, gpu: DevicePointers, host: HostPages, store: bool
+    ) -> bool:
         from vllm.v1.attention.backends.kvarn_attn import KVarNAttentionImpl
 
+        if job_id in self.pending:
+            raise ValueError(f"Duplicate pending transfer {job_id}")
         start = time.perf_counter()
         assert gpu.physical_block_ids is not None
         assert len(gpu.physical_block_ids) == len(host.pages)
@@ -121,11 +137,21 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
                 continue
             assert all(0 < block_id < capacity for block_id in ids)
             assert all(page.group_id == group.group_id for page in pages)
-            sidecars = (
-                KVarNAttentionImpl.prepare_cpu_offload(group.layer_names, ids)
-                if store and group.sink_size_bytes
-                else {}
-            )
+            if store and group.sink_size_bytes:
+                buffers = {
+                    bid: self.host[
+                        page.offset + group.page_size_bytes + 2 : page.offset
+                        + group.page_size_bytes
+                        + group.sink_size_bytes
+                    ]
+                    for bid, page in zip(ids, pages)
+                    if page.has_sink
+                }
+                sidecars = KVarNAttentionImpl.prepare_cpu_offload(
+                    group.layer_names, ids, sink_buffers=buffers
+                )
+            else:
+                sidecars = {}
             restored_sinks: dict[int, torch.Tensor] = {}
             for j, (block_id, page) in enumerate(zip(ids, pages)):
                 cursor = page.offset
@@ -148,7 +174,6 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
                         self.host[cursor] = int(sidecar is not None)
                         if sidecar is not None:
                             assert payload.numel() == sidecar.numel()
-                            payload.copy_(sidecar)
                             sidecar_bytes += payload.numel()
                     elif self.host[cursor].item():
                         restored_sinks[block_id] = payload
@@ -160,21 +185,20 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
         assert ptr_offset == len(gpu.ptrs) == len(gpu.sizes)
         if src_ptrs:
             pointer_dtype = torch.uint64 if current_platform.is_xpu() else torch.int64
-            ops.swap_blocks_batch(
+            copy = ops.swap_blocks_batch
+            if not store and current_platform.is_xpu():
+                copy = ops.swap_blocks_batch_immutable_src
+            copy(
                 torch.tensor(src_ptrs, dtype=pointer_dtype),
                 torch.tensor(dst_ptrs, dtype=pointer_dtype),
                 torch.tensor(sizes, dtype=pointer_dtype),
             )
-            current_platform.current_stream().synchronize()
         for layer_names, ids, sidecars in reloads:
             KVarNAttentionImpl.prepare_cpu_reload(layer_names, ids, sidecars)
-        self.finished.append(
-            TransferResult(
-                job_id=job_id,
-                success=True,
-                transfer_size=sum(sizes) + sidecar_bytes,
-                transfer_time=time.perf_counter() - start,
-            )
+        self.pending[job_id] = _PendingTransfer(
+            current_platform.current_stream().record_event(),
+            start,
+            sum(sizes) + sidecar_bytes,
         )
         return True
 
@@ -195,9 +219,29 @@ class IndependentCPUOffloadingWorker(OffloadingWorker):
         return self._transfer(job_id, device_ptrs, src_spec, store=False)
 
     def get_finished(self) -> list[TransferResult]:
-        finished, self.finished = self.finished, []
+        finished = []
+        for job_id, job in list(self.pending.items()):
+            try:
+                if not job.event.query():
+                    continue
+                finished.append(
+                    TransferResult(
+                        job_id=job_id,
+                        success=True,
+                        transfer_size=job.size,
+                        transfer_time=time.perf_counter() - job.start,
+                    )
+                )
+            except RuntimeError:
+                finished.append(TransferResult(job_id=job_id, success=False))
+            del self.pending[job_id]
         return finished
 
     def wait(self, job_ids: set[int]) -> None:
-        # Every submitted copy is already complete.
-        pass
+        for job_id in job_ids:
+            if job := self.pending.get(job_id):
+                job.event.synchronize()
+
+    def shutdown(self) -> None:
+        self.wait(set(self.pending))
+        self.pending.clear()

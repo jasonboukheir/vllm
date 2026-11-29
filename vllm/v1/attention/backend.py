@@ -480,6 +480,10 @@ class CommonAttentionMetadata:
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
+    seq_lens_cpu_exact: np.ndarray | None = None
+    """Host sequence lengths corrected for earlier speculative rejections."""
+    rows_with_slots_cpu: np.ndarray | None = None
+    """Whether each row owns cache slots on this rank (V2 single-device KVarN)."""
 
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
@@ -550,6 +554,8 @@ class CommonAttentionMetadata:
             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
+            seq_lens_cpu_exact=maybe_slice_reqs(self.seq_lens_cpu_exact),
+            rows_with_slots_cpu=maybe_slice_reqs(self.rows_with_slots_cpu),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )
 

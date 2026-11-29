@@ -93,7 +93,16 @@ def test_independent_host_roundtrip_preserves_group_pages_and_sink_bytes(
     platform.is_xpu.return_value = True
     monkeypatch.setattr(independent, "current_platform", platform)
     sink = torch.arange(6, dtype=torch.uint8)
-    snapshots = MagicMock(return_value={1: sink} if has_sink else {})
+
+    def snapshot(names, ids, *, sink_buffers):
+        if has_sink:
+            sink_buffers[1].copy_(sink)
+            return {1: sink_buffers[1]}
+        return {}
+
+    snapshots = MagicMock(side_effect=snapshot)
+    event = platform.current_stream.return_value.record_event.return_value
+    event.query.return_value = False
     reloads = MagicMock()
     monkeypatch.setattr(KVarNAttentionImpl, "prepare_cpu_offload", snapshots)
     monkeypatch.setattr(KVarNAttentionImpl, "prepare_cpu_reload", reloads)
@@ -116,6 +125,7 @@ def test_independent_host_roundtrip_preserves_group_pages_and_sink_bytes(
             ctypes.memmove(destination, source, size)
 
     monkeypatch.setattr(independent.ops, "swap_blocks_batch", copy_bytes)
+    monkeypatch.setattr(independent.ops, "swap_blocks_batch_immutable_src", copy_bytes)
     manager = BytePoolOffloadingManager(
         512, {3: 20, 7: 96}, sink_bytes={3: 8}, tokens_per_block={3: 128}
     )
@@ -139,7 +149,10 @@ def test_independent_host_roundtrip_preserves_group_pages_and_sink_bytes(
         stored.store_spec,
     )
     manager.complete_store(keys, ctx)
-    snapshots.assert_called_once_with(groups[0].layer_names, [1, 5])
+    assert snapshots.call_args.args == (groups[0].layer_names, [1, 5])
+    assert worker.get_finished() == []
+    worker.wait({1})
+    event.synchronize.assert_called_once_with()
 
     for tensor in tensors:
         tensor.zero_()
@@ -166,11 +179,12 @@ def test_independent_host_roundtrip_preserves_group_pages_and_sink_bytes(
     assert set(sinks) == ({6} if has_sink else set())
     if has_sink:
         torch.testing.assert_close(sinks[6], sink)
+    event.query.return_value = True
     results = worker.get_finished()
     assert [r.job_id for r in results] == [1, 2]
     assert all(r.success and r.transfer_size == 136 + 6 * has_sink for r in results)
     assert worker.get_finished() == []
-    assert platform.current_stream.return_value.synchronize.call_count == 2
+    platform.current_stream.return_value.synchronize.assert_not_called()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
