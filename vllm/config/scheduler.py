@@ -234,6 +234,15 @@ class SchedulerConfig:
     checking the first chunk. Prevents over-admission and KV cache thrashing
     with chunked prefill."""
 
+    scheduler_reserve_running_prefills: bool = False
+    """If True, a new request is admitted only if its full input sequence fits
+    after reserving the blocks that running prefills and parked KV loads still
+    need. This applies to local prompts and new asynchronous KV loads. It
+    prevents concurrent chunked prefills from exhausting the KV cache. With
+    the priority scheduling policy, lower-priority running prefills and those
+    with equal priority but later arrival are not counted. Requires
+    `scheduler_reserve_full_isl`. Disabled with HiSparse."""
+
     watermark: float = Field(default=0.0, ge=0.0, lt=1.0)
     """Fraction of total KV cache blocks to keep free (the watermark) when
     admitting waiting or preempted requests into the running queue. This headroom
@@ -362,6 +371,7 @@ class SchedulerConfig:
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
+            "scheduler_reserve_running_prefills",
             "watermark",
             "prefill_schedule_interval",
             "async_scheduling",

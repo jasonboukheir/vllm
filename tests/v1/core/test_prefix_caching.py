@@ -1532,6 +1532,32 @@ def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
     assert local in scheduler.running
 
 
+def test_hisparse_ignores_reserve_running_prefills(tmp_path):
+    """A HiSparse estimate can be an admission sentinel rather than a block count,
+    so `scheduler_reserve_running_prefills` is not applied: the second prompt
+    starts beside the first, as it does without the flag."""
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path,
+        64,
+        HISPARSE_BLOCK_SIZE,
+        num_gpu_blocks=20,
+        long_prefill_token_threshold=HISPARSE_BLOCK_SIZE,
+        max_num_batched_tokens=64,
+        scheduler_reserve_running_prefills=True,
+    )
+    params = SamplingParams(max_tokens=2, skip_reading_prefix_cache=True)
+    for request_id, offset in (("a", 0), ("b", 1000)):
+        prompt = list(range(offset, offset + 8 * HISPARSE_BLOCK_SIZE))
+        scheduler.add_request(
+            make_request(
+                request_id, prompt, HISPARSE_BLOCK_SIZE, sha256, sampling_params=params
+            )
+        )
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"a": 16, "b": 16}
+
+
 @pytest.mark.parametrize(
     "evictable,local_tokens,free_blocks,admitted",
     [
@@ -6252,6 +6278,36 @@ def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
     )
 
     assert (blocks is not None) is fits
+
+
+@pytest.mark.parametrize(("reservations", "fits"), [((3, 0), False), ((0, 3), True)])
+def test_reserve_running_prefills_by_physical_pool(reservations, fits):
+    """A reservation in the larger pool leaves the smaller pool available."""
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    config = KVCacheConfig(
+        num_blocks=11,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group([name], spec) for name in ("a", "b")],
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=11, group_ids=[0]),
+            KVCachePoolSpec(num_blocks=21, group_ids=[1]),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, enable_caching=True, hash_block_size=block_size
+    )
+    request = make_request("new", list(range(128)), block_size, sha256)
+    # The prompt needs eight of each pool's ten and twenty usable blocks.
+    allocated = manager.allocate_slots(
+        request,
+        block_size,
+        full_sequence_must_fit=True,
+        full_sequence_reserved_blocks=reservations,
+    )
+    assert (allocated is not None) is fits
 
 
 def test_can_fit_full_sequence_full_attention_still_gates_oversized():

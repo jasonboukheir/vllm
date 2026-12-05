@@ -450,6 +450,7 @@ class KVCacheManager:
         reserved_blocks: int | tuple[int, ...] = (),
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        full_sequence_reserved_blocks: int | tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -484,6 +485,9 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            full_sequence_reserved_blocks: Free blocks per physical pool that the
+                `full_sequence_must_fit` check must leave for other requests, such
+                as the rest of running prefills.
 
         Blocks layout:
         ```
@@ -607,11 +611,22 @@ class KVCacheManager:
                     prefill_end=prefill_end,
                 )
             )
+            if isinstance(full_sequence_reserved_blocks, int):
+                if full_sequence_reserved_blocks and len(self.block_pools) != 1:
+                    raise ValueError(
+                        "Reservations must identify each independent KV pool"
+                    )
+                full_sequence_reserved_blocks = (full_sequence_reserved_blocks,) * len(
+                    self.block_pools
+                )
+            elif not full_sequence_reserved_blocks:
+                full_sequence_reserved_blocks = (0,) * len(self.block_pools)
             shortfalls = [
-                required + watermark - pool.get_num_free_blocks()
-                for required, watermark, pool in zip(
+                required + watermark + reserved - pool.get_num_free_blocks()
+                for required, watermark, reserved, pool in zip(
                     num_blocks_to_allocate,
                     watermark_blocks_by_pool,
+                    full_sequence_reserved_blocks,
                     self.block_pools,
                     strict=True,
                 )
