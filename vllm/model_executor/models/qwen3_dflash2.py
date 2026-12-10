@@ -40,6 +40,7 @@ def _dflash2_grouped_conv_kernel(
     GROUP_SIZE: tl.constexpr,
     TAPS: tl.constexpr,
     ELEMENT_BLOCK: tl.constexpr,
+    EAGER_ROUNDING: tl.constexpr,
 ) -> None:
     row = tl.program_id(0) // triton.cdiv(NUM_CHANNELS, ELEMENT_BLOCK)
     col_block = tl.program_id(0) % triton.cdiv(NUM_CHANNELS, ELEMENT_BLOCK)
@@ -50,10 +51,16 @@ def _dflash2_grouped_conv_kernel(
 
     delta_row = delta_ptr + row * delta_stride_row
     x_row = x_ptr + row * x_stride_row
-    accumulator = (
-        tl.load(base_ptr + channels, mask=mask, other=0.0).to(tl.float32)
-        + tl.load(delta_row + groups, mask=mask, other=0.0).to(tl.float32)
-    ) * tl.load(x_row + channels, mask=mask, other=0.0).to(tl.float32)
+    coefficient = tl.load(base_ptr + channels, mask=mask, other=0.0).to(
+        tl.float32
+    ) + tl.load(delta_row + groups, mask=mask, other=0.0).to(tl.float32)
+    if EAGER_ROUNDING:
+        coefficient = coefficient.to(x_ptr.dtype.element_ty).to(tl.float32)
+    accumulator = coefficient * tl.load(x_row + channels, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    if EAGER_ROUNDING:
+        accumulator = accumulator.to(x_ptr.dtype.element_ty).to(tl.float32)
 
     for tap in tl.static_range(1, TAPS):
         tap_mask = mask & (position >= tap)
@@ -71,7 +78,15 @@ def _dflash2_grouped_conv_kernel(
             mask=tap_mask,
             other=0.0,
         ).to(tl.float32)
-        accumulator += coefficient * x
+        if EAGER_ROUNDING:
+            # Reproduce the BF16 eager add, multiply and in-place accumulate.
+            coefficient = coefficient.to(x_ptr.dtype.element_ty).to(tl.float32)
+            product = (coefficient * x).to(x_ptr.dtype.element_ty).to(tl.float32)
+            accumulator = (
+                (accumulator + product).to(x_ptr.dtype.element_ty).to(tl.float32)
+            )
+        else:
+            accumulator += coefficient * x
 
     tl.store(
         output_ptr + row * output_stride_row + channels,
@@ -110,6 +125,7 @@ def dflash2_grouped_conv_impl(
         GROUP_SIZE=group_size,
         TAPS=base.shape[0],
         ELEMENT_BLOCK=element_block,
+        EAGER_ROUNDING=x.is_xpu,
         num_warps=4,
     )
     return output
@@ -152,7 +168,7 @@ def _grouped_conv(
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
-    if hidden_states.is_cuda:
+    if hidden_states.is_cuda or hidden_states.is_xpu:
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
@@ -372,6 +388,43 @@ def _dflash2_score_edges_kernel(
     )
 
 
+@triton.jit
+def _prepare_dflash2_edges_xpu_kernel(
+    pred_ptr,
+    succ_ptr,
+    ids_ptr,
+    hidden_ptr,
+    anchor_ptr,
+    left_ptr,
+    right_ptr,
+    anchor_stride,
+    vocab_size,
+    STEPS: tl.constexpr,
+    K: tl.constexpr,
+    R: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # Each lane prepares one rank component of one candidate pair. The
+    # deterministic oneDNN reduction below matches the eager BF16 einsum.
+    row = tl.program_id(0)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    ok = col < K * R
+    k, r = col // R, col % R
+    candidate = tl.load(ids_ptr + row * K + k, ok, other=0).to(tl.int64)
+    if row % STEPS == 0:
+        prev = tl.load(anchor_ptr + (row // STEPS) * anchor_stride).to(tl.int64)
+        prev = tl.full((TILE,), 0, tl.int64) + tl.minimum(
+            tl.maximum(prev, 0), vocab_size - 1
+        )
+    else:
+        prev = tl.load(ids_ptr + (row - 1) * K + k, ok, other=0).to(tl.int64)
+    left = tl.load(pred_ptr + prev * R + r, ok, other=0)
+    hidden = tl.load(hidden_ptr + row * R + r, ok, other=0)
+    right = tl.load(succ_ptr + candidate * R + r, ok, other=0)
+    tl.store(left_ptr + row * K * R + col, left * hidden, ok)
+    tl.store(right_ptr + row * K * R + col, right, ok)
+
+
 def _score_edges_output(candidate_ids: torch.Tensor) -> torch.Tensor:
     num_reqs, steps, top_k = candidate_ids.shape
     return candidate_ids.new_empty((num_reqs, steps, top_k, top_k), dtype=torch.float32)
@@ -390,6 +443,31 @@ def dflash2_score_edges_impl(
     if num_reqs * steps == 0:
         return output
     vocab_size, rank = predecessor_table.shape
+    if candidate_ids.is_xpu:
+        shape = (num_reqs, steps, top_k, rank)
+        left = predecessor_table.new_empty(shape)
+        right = successor_table.new_empty(shape)
+        tile = 256
+        _prepare_dflash2_edges_xpu_kernel[
+            (num_reqs * steps, triton.cdiv(top_k * rank, tile))
+        ](
+            predecessor_table,
+            successor_table,
+            candidate_ids.contiguous(),
+            hidden.contiguous(),
+            anchor_token_ids,
+            left,
+            right,
+            anchor_token_ids.stride(0),
+            vocab_size,
+            STEPS=steps,
+            K=top_k,
+            R=rank,
+            TILE=tile,
+        )
+        return unary_logits.float()[:, :, None] + torch.einsum(
+            "blpr,blcr->blpc", left, right
+        )
     _dflash2_score_edges_kernel[(num_reqs * steps,)](
         predecessor_table,
         successor_table,
@@ -437,7 +515,7 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
-    if candidate_ids.is_cuda:
+    if candidate_ids.is_cuda or candidate_ids.is_xpu:
         return torch.ops.vllm.dflash2_score_edges(
             predecessor_table,
             successor_table,
