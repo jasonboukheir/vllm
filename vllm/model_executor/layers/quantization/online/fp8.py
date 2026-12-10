@@ -435,6 +435,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
     accepts_activation_override = True
     supports_lm_head = True
 
+    channel_scale = staticmethod(_fp8_channel_scale)
+
     def __init__(self, activation_quant_key: QuantKey | None = kFp8DynamicTokenSym):
         super().__init__()
         self.activation_quant_key = self.resolve_activation_quant_key(
@@ -533,7 +535,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         amax = amax_for_tp_weight_quant(
             amax, _is_tp_sharded(layer, reduces_output_dim=False)
         )
-        weight_scale = _fp8_channel_scale(amax)
+        weight_scale = self.channel_scale(amax)
         qweight = _fp8_quant_per_channel(weight, weight_scale)
 
         replace_parameter(layer, "weight", qweight.t())

@@ -11,6 +11,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -238,6 +239,17 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
+        if quant_config is None and current_platform.is_xpu():
+            from vllm.models.qwen4_exp.xpu.quantization import (
+                Qwen4W8A16Config,
+                use_dflash2_w8a16,
+            )
+
+            if use_dflash2_w8a16(vllm_config):
+                quant_config = Qwen4W8A16Config(
+                    r"re:.*layers\.\d+\.(?:self_attn\.(?:qkv_proj|o_proj)|"
+                    r"mlp\.(?:gate_up_proj|down_proj)|(?:attention_conv|mlp_conv)\.kernel_projection)$"
+                )
         super().__init__(
             vllm_config,
             config=config,
@@ -249,7 +261,9 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         # Restrict the Xe2 specialization to Qwen4 DFlash2 draft layers.
         self.self_attn.attn.qwen4_xe2_draft = (
             vllm_config.speculative_config is not None
-            and getattr(vllm_config.speculative_config.target_model_config, "architecture", None)
+            and getattr(
+                vllm_config.speculative_config.target_model_config, "architecture", None
+            )
             == "Qwen4MoeForConditionalGeneration"
         )
         from vllm.v1.worker.gpu.spec_decode.dflash.config import (
