@@ -15,6 +15,7 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+_DECODE_MIN_DOT_N = 16 if current_platform.is_xpu() else 1
 
 
 @triton.jit
@@ -38,13 +39,17 @@ def _qsa_mqa_paged_uniform_kernel(
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
+    MIN_DOT_N: tl.constexpr = 1,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
     NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
-    DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
+    # The masked query rows fill an Intel sub-group for q=1, heads=4.
+    DECODE_QUERY_LEN_PADDED: tl.constexpr = max(
+        triton.next_power_of_2(DECODE_QUERY_LEN), MIN_DOT_N // NUM_HEADS_PADDED
+    )
     # tl.dot requires a reduction dimension of at least 16.
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
     request = tl.program_id(0)
@@ -386,6 +391,7 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
+            MIN_DOT_N=_DECODE_MIN_DOT_N,
             launch_pdl=use_pdl,
             # tuned on GB300
             num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
@@ -581,6 +587,18 @@ def _topk(
 ) -> None:
     # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if current_platform.is_xpu():
+        torch.ops._C.qwen4_top_k_per_row_decode(
+            logits,
+            1,
+            visible_blocks,
+            block_indices,
+            logits.shape[0],
+            logits.stride(0),
+            logits.stride(1),
+            block_topk,
+        )
+        return
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
@@ -674,6 +692,7 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
+        MIN_DOT_N=_DECODE_MIN_DOT_N,
         launch_pdl=use_pdl,
         # tuned on GB300
         num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,

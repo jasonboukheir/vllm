@@ -83,6 +83,7 @@ class GatedResidual(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self._xe_down = None
         self.config = config
         self.hc_lowrank = config.hc_lowrank
         self.hc_count = config.hc_count
@@ -179,6 +180,31 @@ class GatedResidual(nn.Module):
                 torch.accelerator.current_device_index(),
             )
 
+    def process_weights_after_loading(self) -> None:
+        if current_platform.is_xpu():
+            from vllm.models.qwen4_exp.xpu.hyperconnection import prepare
+
+            prepare(self)
+
+    def _mix_projections(self, xn):
+        if (
+            self._xe_down is not None
+            and 0 < xn.shape[0] <= 32
+            and isinstance(self.input_mix_weight_up, ReplicatedLinear)
+            and isinstance(
+                self.input_mix_weight_down_block_inject
+                if self.use_combine
+                else self.input_mix_weight_down,
+                MergedColumnParallelLinear if self.use_combine else ReplicatedLinear,
+            )
+        ):
+            mixed, injection = torch.ops._xpu_C.qwen4_hc_mix(
+                xn, self._xe_down, self._xe_up, self._xe_table, self.use_combine
+            )
+            return mixed, injection if self.use_combine else None
+        lowrank, injection = self._down_and_inject(xn)
+        return self._up_gate_mix(lowrank, xn), injection
+
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -249,8 +275,7 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        lowrank, injection = self._down_and_inject(xn)
-        block_input = self._up_gate_mix(lowrank, xn)
+        block_input, injection = self._mix_projections(xn)
 
         return hidden_states, block_input, injection
 
@@ -276,8 +301,7 @@ class GatedResidual(nn.Module):
             self.hc_count,
         )
 
-        lowrank, injection = self._down_and_inject(xn)
-        block_input = self._up_gate_mix(lowrank, xn)
+        block_input, injection = self._mix_projections(xn)
 
         return hidden_states, block_input, injection
 

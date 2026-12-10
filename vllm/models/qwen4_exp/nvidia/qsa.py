@@ -447,7 +447,9 @@ class Qwen4ExpQSAImpl(
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if not current_platform.is_xpu() and (
+                cap is None or cap < (8, 9) or cap.major not in (8, 9, 10)
+            ):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
@@ -521,6 +523,46 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
+            if query.device.type == "xpu":
+                gate = output_gate.reshape_as(query)
+                ratio = layer.indexer.compress_ratio
+                # Preserve the released prefill and decode rounding on Brutus.
+                if (
+                    block_indices.shape[1] == 512
+                    and query.shape[1:] == (16, 256)
+                    and key_cache.shape[2] == 2
+                    and ratio == 4
+                    and torch.ops._xpu_C.is_xe2_arch()
+                ):
+                    torch.ops._xpu_C.qwen4_qsa_nvfp4_attention(
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_indices,
+                        nvidia_metadata.block_table,
+                        token_to_req,
+                        positions,
+                        gate,
+                        out,
+                        use_prefill_config,
+                        self.scale,
+                    )
+                else:
+                    from vllm.models.qwen4_exp.xpu.qsa import qsa_sparse_paged_attention
+
+                    qsa_sparse_paged_attention(
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_indices,
+                        nvidia_metadata.block_table,
+                        token_to_req,
+                        out=out,
+                        output_gate=gate,
+                        positions=positions,
+                        compress_ratio=ratio,
+                    )
+                return output
             primts_meta = nvidia_metadata.nvfp4_primts
             if primts_meta is not None:
                 assert nvidia_metadata.seq_lens is not None
@@ -664,10 +706,12 @@ class Qwen4ExpQSAImpl(
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
-            # bytes (same itemsize, so shape and strides are preserved). Below
-            # sm_89 the kernel byte-decodes the raw uint8 storage instead.
-            if current_platform.has_device_capability(89):
+            # The cache is allocated as uint8; on sm_89+ and XPU reinterpret the
+            # e4m3 bytes (same itemsize, so shape and strides are preserved).
+            # Below sm_89 the kernel byte-decodes the raw uint8 storage instead.
+            from .ops.qsa import fp8_kv_view_is_native
+
+            if fp8_kv_view_is_native():
                 key_cache = key_cache.view(torch.float8_e4m3fn)
                 value_cache = value_cache.view(torch.float8_e4m3fn)
             # Host-side per-tensor dequant scales (Python floats), as used by
@@ -806,9 +850,23 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        max_position = config.max_position_embeddings
+        if (
+            current_platform.is_xpu()
+            and vllm_config.num_speculative_tokens
+            and vllm_config.model_config.max_model_len > 0
+            and config.rope_parameters.get("rope_type", "default") == "default"
+        ):
+            # Unpruned image grid coordinates fit within the token span. The
+            # existing M-RoPE multiplier still covers video pruning positions.
+            max_position = min(
+                max_position,
+                vllm_config.model_config.max_model_len
+                + vllm_config.num_speculative_tokens,
+            )
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
-            max_position=config.max_position_embeddings,
+            max_position=max_position,
             rope_parameters=config.rope_parameters,
             mrope_positions_factor=mrope_positions_factor(vllm_config),
         )
@@ -830,7 +888,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
-            and current_platform.is_cuda()
+            and (current_platform.is_cuda() or current_platform.is_xpu())
             and supports_dtype
             and (not mrope_section or supports_mrope)
         )
@@ -905,13 +963,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. The fused writer receives an fp8
         # pointer, which Triton cannot lower below sm_89.
+        from .ops.qsa import fp8_kv_view_is_native
+
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
-            and (
-                self.kv_cache_torch_dtype != torch.uint8
-                or current_platform.has_device_capability(89)
-            )
+            and not (current_platform.is_xpu() and self.impl.is_nvfp4)
+            and (self.kv_cache_torch_dtype != torch.uint8 or fp8_kv_view_is_native())
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the

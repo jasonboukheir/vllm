@@ -2482,6 +2482,17 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     moe_config=layer.moe_config,
                 )
             if quant_algo == "NVFP4":
+                cfg = get_current_vllm_config_or_none()
+                if (
+                    current_platform.is_xpu()
+                    and cfg is not None
+                    and cfg.model_config.architecture
+                    == "Qwen4MoeForConditionalGeneration"
+                    and torch.ops._xpu_C.is_xe2_arch()
+                ):
+                    from vllm.models.qwen4_exp.xpu.moe import ModelOptQwen4Xe2Experts
+
+                    return ModelOptQwen4Xe2Experts(self.nvfp4_config, layer.moe_config)
                 return ModelOptNvFp4FusedMoE(
                     quant_config=self.nvfp4_config,
                     moe_config=layer.moe_config,

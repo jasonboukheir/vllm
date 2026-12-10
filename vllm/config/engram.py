@@ -112,6 +112,17 @@ class EngramConfig:
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _file_gather_alias(cls, data):
+        if isinstance(data, dict) and "host_file_gather" in data:
+            data = dict(data)
+            value = data.pop("host_file_gather")
+            if "disk_offload" in data and data["disk_offload"] != value:
+                raise ValueError("host_file_gather and disk_offload disagree")
+            data["disk_offload"] = value
+        return data
+
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
@@ -166,8 +177,12 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not current_platform.is_cuda():
-                raise ValueError("disk_offload requires a Qwen4Exp model on CUDA")
+            if field != "ple_layer_ids" or not (
+                current_platform.is_cuda() or current_platform.is_xpu()
+            ):
+                raise ValueError(
+                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
+                )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"

@@ -246,6 +246,12 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             quant_config=quant_config,
             prefix=prefix,
         )
+        # Restrict the Xe2 specialization to Qwen4 DFlash2 draft layers.
+        self.self_attn.attn.qwen4_xe2_draft = (
+            vllm_config.speculative_config is not None
+            and getattr(vllm_config.speculative_config.target_model_config, "architecture", None)
+            == "Qwen4MoeForConditionalGeneration"
+        )
         from vllm.v1.worker.gpu.spec_decode.dflash.config import (
             DFlashSpeculatorConfig,
         )

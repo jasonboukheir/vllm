@@ -368,10 +368,24 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
 
+        max_position = config.max_position_embeddings
+        spec = vllm_config.speculative_config
+        if (
+            current_platform.is_xpu()
+            and spec is not None
+            and spec.target_model_config is not None
+            and spec.target_model_config.architecture
+            == "Qwen4MoeForConditionalGeneration"
+            and spec.target_model_config.max_model_len > 0
+            and config.rope_parameters.get("rope_type", "default") == "default"
+        ):
+            # DFlash uses absolute token positions; the query builder clamps
+            # speculative lookahead to the target's configured sequence limit.
+            max_position = min(max_position, spec.target_model_config.max_model_len)
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
-            max_position=config.max_position_embeddings,
+            max_position=max_position,
             num_kv_heads=config.num_key_value_heads,
             rms_norm_eps=config.rms_norm_eps,
             attention_bias=getattr(config, "attention_bias", False),

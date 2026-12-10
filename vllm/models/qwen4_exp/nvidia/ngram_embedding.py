@@ -553,6 +553,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         num_reqs = query_start_loc.numel() - 1
         num_tokens = input_ids.shape[0]
 
+        if input_ids.device.type == "xpu":
+            ids = torch.ops._xpu_C.qwen4_exp_ple_ngram_ids(
+                input_ids.long(),
+                query_start_loc,
+                ngram_context.long(),
+                self.layer_multipliers,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_heads_offsets,
+                self.eos_token_id,
+                self.heads_per_ngram,
+            )
+            if output is not None:
+                output.copy_(ids)
+                return output
+            return ids
         if input_ids.is_cuda:
             return ple_ngram_ids(
                 input_ids=input_ids,

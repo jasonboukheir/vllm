@@ -380,39 +380,66 @@ class Qwen2_5_VisionAttention(nn.Module):
         # Only used for FlashInfer CuDNN backend.
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
-        # [s, b, c] --> [s, b, head * 3 * head_dim]
-        x, _ = self.qkv(x)
         seq_len, batch_size, _ = x.shape
-
-        qkv = einops.rearrange(
-            x,
-            "s b (three head head_dim) -> b s three head head_dim",
-            three=3,
-            head=self.num_attention_heads_per_partition,
-        )
-
-        if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
-            qk, v = qkv[:, :, :2], qkv[:, :, 2]
-
-            qk_reshaped = einops.rearrange(
-                qk, "b s two head head_dim -> (two b) s head head_dim", two=2
-            )
-            qk_reshaped = qk_reshaped.contiguous()
-            qk_rotated = self.apply_rotary_emb(
-                qk_reshaped,
-                rotary_pos_emb_cos,
-                rotary_pos_emb_sin,
-            )
-            qk_rotated = qk_rotated.view(
-                2,
-                batch_size,
-                seq_len,
-                self.num_attention_heads_per_partition,
-                self.hidden_size_per_attention_head,
-            )
-            q, k = qk_rotated.unbind(dim=0)
+        if (
+            x.device.type == "xpu"
+            and batch_size == 1
+            and seq_len > 1024
+            and self.hidden_size_per_attention_head == 72
+            and rotary_pos_emb_cos is not None
+        ):
+            # Apply the pointwise rotary transform in tiles. All keys and values
+            # remain visible to the same full-sequence attention operation.
+            shape = (1, seq_len, self.num_attention_heads_per_partition, 72)
+            q, k, v = (x.new_empty(shape) for _ in range(3))
+            for start in range(0, seq_len, 1024):
+                end = min(seq_len, start + 1024)
+                packed, _ = self.qkv(x[start:end])
+                tiles = packed.view(
+                    end - start, 3, self.num_attention_heads_per_partition, 72
+                )
+                pair = tiles[:, :2].transpose(0, 1).contiguous()
+                rotated = self.apply_rotary_emb(
+                    pair, rotary_pos_emb_cos[start:end], rotary_pos_emb_sin[start:end]
+                )
+                q[0, start:end].copy_(rotated[0])
+                k[0, start:end].copy_(rotated[1])
+                v[0, start:end].copy_(tiles[:, 2])
+            del packed, tiles, pair, rotated
         else:
-            q, k, v = qkv.unbind(dim=2)
+            # [s, b, c] --> [s, b, head * 3 * head_dim]
+            x, _ = self.qkv(x)
+            seq_len, batch_size, _ = x.shape
+
+            qkv = einops.rearrange(
+                x,
+                "s b (three head head_dim) -> b s three head head_dim",
+                three=3,
+                head=self.num_attention_heads_per_partition,
+            )
+
+            if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
+                qk, v = qkv[:, :, :2], qkv[:, :, 2]
+
+                qk_reshaped = einops.rearrange(
+                    qk, "b s two head head_dim -> (two b) s head head_dim", two=2
+                )
+                qk_reshaped = qk_reshaped.contiguous()
+                qk_rotated = self.apply_rotary_emb(
+                    qk_reshaped,
+                    rotary_pos_emb_cos,
+                    rotary_pos_emb_sin,
+                )
+                qk_rotated = qk_rotated.view(
+                    2,
+                    batch_size,
+                    seq_len,
+                    self.num_attention_heads_per_partition,
+                    self.hidden_size_per_attention_head,
+                )
+                q, k = qk_rotated.unbind(dim=0)
+            else:
+                q, k, v = qkv.unbind(dim=2)
 
         context_layer = self.attn(
             query=q,
@@ -422,6 +449,9 @@ class Qwen2_5_VisionAttention(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
+
+        # Full attention has consumed these staging tensors before projection.
+        del q, k, v
 
         context_layer = einops.rearrange(
             context_layer, "b s h d -> s b (h d)", b=batch_size

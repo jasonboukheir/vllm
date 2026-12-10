@@ -512,6 +512,12 @@ class Qwen3_VisionBlock(nn.Module):
             sequence_lengths=sequence_lengths,
         )
 
+        if x.device.type == "xpu" and x.shape[0] > 1024 and x.shape[-1] == 1152:
+            # These two projections and the residual are independent per patch.
+            # Bound the 4304-channel BF16 activation for full-resolution inputs.
+            for rows in x.split(1024, dim=0):
+                rows.add_(self.mlp(self.norm2(rows)))
+            return x
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -881,6 +887,7 @@ class Qwen3_VisionTransformer(nn.Module):
         )
         hidden_states = self.patch_embed(hidden_states)
 
+        local_metadata = encoder_metadata is None
         if encoder_metadata is None:
             if isinstance(grid_thw, list):
                 grid_thw_list = grid_thw
@@ -889,7 +896,11 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states + pos_embeds
+        if hidden_states.device.type == "xpu" and local_metadata:
+            hidden_states.add_(pos_embeds)
+            del encoder_metadata["pos_embeds"], pos_embeds
+        else:
+            hidden_states = hidden_states + pos_embeds
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []
