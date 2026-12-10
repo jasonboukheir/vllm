@@ -219,12 +219,18 @@ class XPUWorker(Worker):
             elif policy == "onednn":
                 torch.backends.mkldnn.deterministic = True
             elif policy not in ("global", "default"):
-                raise ValueError("VLLM_XPU_MODEL_DETERMINISM must be global, onednn or default")
-            logger.info("XPU model determinism %s: algorithms=%s, warn_only=%s, fill=%s, oneDNN=%s",
-                        policy, torch.are_deterministic_algorithms_enabled(),
-                        torch.is_deterministic_algorithms_warn_only_enabled(),
-                        torch.utils.deterministic.fill_uninitialized_memory,
-                        torch.backends.mkldnn.deterministic)
+                raise ValueError(
+                    "VLLM_XPU_MODEL_DETERMINISM must be global, onednn or default"
+                )
+            logger.info(
+                "XPU model determinism %s: algorithms=%s, warn_only=%s,"
+                " fill=%s, oneDNN=%s",
+                policy,
+                torch.are_deterministic_algorithms_enabled(),
+                torch.is_deterministic_algorithms_warn_only_enabled(),
+                torch.utils.deterministic.fill_uninitialized_memory,
+                torch.backends.mkldnn.deterministic,
+            )
         _configure_kvarn_onednn_determinism(self.cache_config.cache_dtype)
         configure_xpu_kvarn_request_stability(self.vllm_config)
 
@@ -267,6 +273,9 @@ class XPUWorker(Worker):
 
         # take current memory snapshot
         self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+        if self.cache_config.enable_extensible_kv_cache:
+            # Measure with the same API as post-warmup cache sizing.
+            self.init_free_memory = current_platform.free_device_memory(self.device)
         self.requested_memory = request_memory(init_snapshot, self.cache_config)
         logger.debug("worker init memory snapshot: %r", self.init_snapshot)
         logger.debug(
