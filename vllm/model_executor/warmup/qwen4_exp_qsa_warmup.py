@@ -30,7 +30,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         elif (
             owner is None
             and isinstance(layer, attn_module.Qwen4ExpQSAAttention)
-            and not layer.impl.is_nvfp4
+            and (worker.device.type == "xpu" or not layer.impl.is_nvfp4)
         ):
             owner = layer
     if indexer is None:
@@ -55,6 +55,64 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
 
     k_cache = indexer.compressed_key_cache.kv_cache
     assert k_cache.numel()
+    if k_cache.is_xpu:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+            qsa_compress_groups_with_ratio,
+            qsa_store_cache_rows,
+        )
+        from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+        # Temperature sampling promotes target logits to FP32. Graph capture
+        # exercises the BF16 signature but leaves this first live launch cold.
+        token = torch.zeros(1, device=k_cache.device, dtype=torch.int64)
+        temperature = torch.ones(1, device=k_cache.device, dtype=torch.float32)
+        logits = temperature.new_zeros((1, runner.vocab_size))
+        gumbel_sample(
+            logits,
+            token,
+            temperature,
+            token,
+            token,
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=runner.sampler.use_fp64_gumbel,
+        )
+
+        state = indexer.raw_key_cache
+        cache = state.key_cache
+        rope = state.rope_position_cache
+        rows = 16
+        width = indexer.index_head_dim
+        # Use the interleaved Q/K row stride and actual VMM cache views.
+        # Invalid slots exercise the launch without modifying the live cache.
+        qk = cache.new_zeros((rows, (indexer.index_n_heads + 1) * width))
+        keys = qk[:, -width:].unsqueeze(1)
+        positions = torch.arange(rows, device=cache.device)
+        rope_rows = positions.view(-1, 1, 1).expand(-1, 1, 3)
+        if rope is not None:
+            rope_rows = torch.zeros(
+                (3, rows), device=cache.device, dtype=torch.int64
+            ).T.unsqueeze(1)
+        slots = torch.full_like(positions, -1)
+        requests = torch.zeros_like(positions, dtype=torch.int32)
+        starts = torch.tensor([0, rows], device=cache.device, dtype=torch.int32)
+        pooled, _ = qsa_compress_groups_with_ratio(
+            keys,
+            rope_rows,
+            cache,
+            block_table_for(state.prefix),
+            requests,
+            starts,
+            positions,
+            slots,
+            indexer.compress_ratio,
+            rope,
+        )
+        qsa_store_cache_rows(k_cache, slots, pooled)
+        qsa_store_cache_rows(cache, slots, keys)
+        if rope is not None:
+            qsa_store_cache_rows(rope, slots, rope_rows)
+
     profiles = warmup_qsa_mqa_paged_decode(
         k_cache,
         block_table_for(indexer.compressed_key_cache.prefix),
@@ -96,9 +154,16 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     if owner is None:
         return
 
-    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-        warmup_qsa_sparse_paged_attention,
-    )
+    if k_cache.is_xpu:
+        from vllm.models.qwen4_exp.xpu.qsa import warmup_qsa_sparse_paged_attention
+
+        cache_kwargs = {"is_nvfp4": owner.impl.is_nvfp4}
+    else:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+            warmup_qsa_sparse_paged_attention,
+        )
+
+        cache_kwargs = {}
 
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
@@ -108,6 +173,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         num_query_heads=owner.num_heads,
         block_topk=indexer.block_topk,
         compress_ratio=indexer.compress_ratio,
+        **cache_kwargs,
     )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
@@ -121,5 +187,6 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             block_topk=indexer.block_topk,
             compress_ratio=indexer.compress_ratio,
             physical_indices=True,
+            **cache_kwargs,
         )
         logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)
