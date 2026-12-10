@@ -564,7 +564,7 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
 
 @pytest.mark.parametrize(
-    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [8])]
+    ("retention_interval", "cached"), [(None, [2, 3, 4, 7, 8, 9]), (0, [7, 8])]
 )
 def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     retention_interval, cached

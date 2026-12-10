@@ -113,6 +113,17 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
 
+    # Optional CPU-only checkpoint policy. GPU checkpoint generation retains
+    # its configured cadence so local active requests can still share it.
+    dense_prefix_tokens: int = 0
+    cpu_checkpoint_interval: int | None = None
+
+    def early_boundaries(self, prompt_len: int) -> tuple[int, ...]:
+        if not self.dense_prefix_tokens or not self.alignment_tokens:
+            return ()
+        step = self.alignment_tokens
+        return tuple(range(step, min(prompt_len, self.dense_prefix_tokens) + 1, step))
+
     @property
     def supports_handoff(self) -> bool:
         """Whether the KV cache manager can hand off state blocks."""
@@ -225,7 +236,28 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        cpu_interval = spec.extra_config.get("cpu_checkpoint_interval")
+        dense_limit = int(spec.extra_config.get("cpu_dense_prefix_tokens", 0))
+        if cpu_interval is not None:
+            cpu_interval = int(cpu_interval)
+            if (
+                not alignment_tokens
+                or not retention_interval
+                or cpu_interval <= 0
+                or cpu_interval % alignment_tokens
+                or cpu_interval % retention_interval
+                or dense_limit < 0
+                or dense_limit % alignment_tokens
+            ):
+                raise ValueError(
+                    "CPU checkpoint intervals must align with GPU checkpoints"
+                )
+        elif dense_limit:
+            raise ValueError("cpu_dense_prefix_tokens requires cpu_checkpoint_interval")
+
         return cls(
+            dense_prefix_tokens=dense_limit,
+            cpu_checkpoint_interval=cpu_interval,
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
             blocks_per_chunk=spec.blocks_per_chunk,

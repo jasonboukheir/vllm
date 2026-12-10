@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
@@ -98,6 +99,25 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     or boundary % group_config.tokens_per_chunk != 0
                 ):
                     continue
+
+                interval = self._config.cpu_checkpoint_interval
+                if (
+                    interval
+                    and boundary > self._config.dense_prefix_tokens
+                    and boundary % interval
+                ):
+                    alignment = self._config.alignment_tokens
+                    assert alignment is not None
+                    reachable = replay_boundaries(
+                        req.num_prompt_tokens,
+                        self._config.num_hash_lookahead_tokens,
+                    ) + (req.shared_prefix_boundary or 0,)
+                    if req.is_finished():
+                        reachable += (max_boundary,)
+                    if all(
+                        pos // alignment * alignment != boundary for pos in reachable
+                    ):
+                        continue
 
                 key = req_status.register_boundary_key(group_idx, boundary)
                 store_output = sink.prepare_store([key], req_status.req_context)

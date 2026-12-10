@@ -80,6 +80,7 @@ def select_store_candidates(
             req.num_prompt_tokens,
             num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
         )
+        reachable_boundaries += config.early_boundaries(req.num_prompt_tokens)
         if req.shared_prefix_boundary:
             reachable_boundaries += (req.shared_prefix_boundary,)
 
@@ -238,7 +239,7 @@ def _reachable_store_block_mask(
         alignment_tokens=config.alignment_tokens,
         block_size=group_config.block_size,
         manager_config=manager_config,
-        retention_interval=config.retention_interval,
+        retention_interval=config.cpu_checkpoint_interval or config.retention_interval,
         reachable_boundaries=reachable_boundaries,
         dcp_world_size=config.dcp_world_size,
         final_segment_end_block=(

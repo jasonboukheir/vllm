@@ -42,7 +42,10 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    ShortConvStateManager,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -303,6 +306,28 @@ class OffloadingConnectorScheduler:
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
         )
+
+        # The conv keeps rows immediately before a reusable prompt boundary.
+        # End a multi-chunk replay there so the normal H2D window restores
+        # those exact rows and the coordinator can publish a live hybrid hit.
+        self._conv_replay_alignment = (
+            (self.config.alignment_tokens or 0)
+            if any(
+                issubclass(group.manager_cls, ShortConvStateManager)
+                for group in self.config.kv_group_configs
+            )
+            else 0
+        )
+        # Recomputing a page to establish a shareable hybrid hit pays off
+        # when independent copies would exhaust the device during a wave.
+        self._independent_prompt_budget = 0
+        if self._conv_replay_alignment:
+            capacity = vllm_config.cache_config.kv_cache_size_tokens
+            self._independent_prompt_budget = (
+                capacity // vllm_config.scheduler_config.max_num_seqs
+                if capacity is not None
+                else vllm_config.model_config.max_model_len
+            )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
@@ -989,6 +1014,21 @@ class OffloadingConnectorScheduler:
             # (async_init).
             num_hit_tokens = 0
         else:
+            if (
+                self._conv_replay_alignment
+                and request.num_prompt_tokens > self._independent_prompt_budget
+            ):
+                boundary = get_reusable_prefix_length(
+                    request.num_tokens,
+                    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                    alignment_tokens=self._conv_replay_alignment,
+                )
+                limit = max(0, boundary - num_computed_tokens)
+                max_num_new_tokens = (
+                    limit
+                    if max_num_new_tokens is None
+                    else min(max_num_new_tokens, limit)
+                )
             lookup_start = time.monotonic()
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
             self._connector_stats.observe_histogram(

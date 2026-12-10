@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from math import gcd
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -1228,18 +1229,13 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         num_contiguous_blocks = 0
         match_found = False
         # Search from right to left and early stop when a match is found.
-        for i in range(max_num_blocks - 1, -1, -1):
+        stride = alignment_tokens // gcd(alignment_tokens, block_size)
+        end = max_num_blocks // stride * stride
+        i = end - 1
+        while i >= 0:
             if cached_block := block_pool.get_cached_block(
                 block_hashes[i], kv_cache_group_ids
             ):
-                # Skip prefix matching check if the block is not aligned with
-                # `alignment_tokens`.
-                if (
-                    num_contiguous_blocks == 0
-                    and block_size != alignment_tokens
-                    and ((i + 1) * block_size) % alignment_tokens != 0
-                ):
-                    continue
                 # Add the cached block to the computed blocks.
                 for computed, cached in zip(computed_blocks, cached_block):
                     computed[i] = cached
@@ -1252,8 +1248,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                         del computed[i + num_contiguous_blocks :]
                     match_found = True
                     break
+                i -= 1
             else:
                 num_contiguous_blocks = 0
+                i = i // stride * stride - 1
         if not match_found:
             # The first `num_contiguous_blocks` is a cache hit even if
             # `num_contiguous_blocks < sliding_window_contiguous_blocks`.
@@ -1568,8 +1566,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             # CPU replay checks every group at a periodic checkpoint. Keep the
             # materialized draft window there together with the target state.
             return super().reachable_block_mask(
-                start_block, end_block, alignment_tokens, block_size, manager_config,
-                retention_interval, reachable_boundaries, dcp_world_size,
+                start_block,
+                end_block,
+                alignment_tokens,
+                block_size,
+                manager_config,
+                retention_interval,
+                reachable_boundaries,
+                dcp_world_size,
                 final_segment_end_block,
             )
         # A hit at a boundary `b` for a request ending at `b + 1` reads the
@@ -1581,7 +1585,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         mask = [False] * (end_block - start_block)
         for boundary_tokens in reachable_boundaries:
             hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens
-            first_read = max(boundary_tokens + 1 - num_retained_tokens, 0)
+            first_read = max(hit_tokens + 1 - num_retained_tokens, 0)
             for j in range(
                 max(start_block, first_read // block_size),
                 min(end_block, hit_tokens // block_size),
@@ -1653,6 +1657,7 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
         assert isinstance(params, ShortConvStateManager.Params)
         self.tail_tokens += params.extra_retained_tokens
         self._null_block = self.block_pool.discard_block
+        self._live_boundary_rows: dict[str, list[KVCacheBlock]] = {}
         self._reachable_boundaries: dict[str, tuple[int, ...]] = {}
 
     def set_reachable_boundaries(
@@ -1662,7 +1667,35 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._reachable_boundaries.pop(request_id, None)
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        blocks.extend(self._live_boundary_rows.pop(request_id, ()))
+        return blocks
+
+    def _remove_blocks_in_range(
+        self, request_id: str, first_block: int, last_block: int
+    ) -> None:
+        # The conv no longer reads an old row itself, but a sibling can
+        # still adopt it at the owner's prompt boundary. Keep the active
+        # request's reference after the worker drops the row from its table.
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks and self.enable_caching and not self.block_pool.retain_idle_cache:
+            start = max(first_block, self._num_null_prefix_blocks.get(request_id, 0))
+            end = min(last_block, len(blocks))
+            need = cdiv(self.manager_config.params.sliding_window - 1, self.block_size)
+            alignment = self.cache_hit_alignment_tokens
+            positions = set()
+            for boundary in self._reachable_boundaries.get(request_id, ()):
+                stop = boundary // alignment * alignment // self.block_size
+                positions.update(range(max(start, stop - need), min(end, stop)))
+            rows = [
+                blocks[i]
+                for i in positions
+                if blocks[i].block_hash is not None and not blocks[i].is_null
+            ]
+            if rows:
+                self.block_pool.touch(rows)
+                self._live_boundary_rows.setdefault(request_id, []).extend(rows)
+        super()._remove_blocks_in_range(request_id, first_block, last_block)
 
     def _boundary_tail_mask(
         self, request_id: str, start_block: int, end_block: int

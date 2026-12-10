@@ -6974,8 +6974,9 @@ def test_reachable_block_mask_chunk_to_block_index_conversion(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize("cpu_tier_override", [False, True])
 def test_retention_interval_sparsifies_swa_stores(
-    request_runner, async_scheduling: bool
+    request_runner, async_scheduling: bool, cpu_tier_override: bool
 ):
     """retention_interval reduces the number of SWA chunks stored.
 
@@ -7023,6 +7024,11 @@ def test_retention_interval_sparsifies_swa_stores(
         async_scheduling=async_scheduling,
         kv_cache_groups=kv_cache_groups,
         retention_interval=32,
+        extra_config_overrides=(
+            {"cpu_dense_prefix_tokens": 16, "cpu_checkpoint_interval": 64}
+            if cpu_tier_override
+            else {}
+        ),
     )
 
     assert runner.connector_scheduler.config.retention_interval == 32
@@ -7050,8 +7056,8 @@ def test_retention_interval_sparsifies_swa_stores(
             (0, 1),
             (0, 2),
             (0, 3),
-            (1, 6),
-            (1, 7),
+            (1, 2 if cpu_tier_override else 6),
+            (1, 3 if cpu_tier_override else 7),
             (1, 10),
             (1, 11),
             (1, 14),
@@ -7565,3 +7571,123 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
         for g in [0, 1]
     )
+
+
+@pytest.mark.parametrize(
+    "dense,interval",
+    [(16, None), (16, 0), (16, 20), (-16, 32), (17, 32)],
+)
+def test_cpu_checkpoint_policy_validates_gpu_alignment(dense, interval):
+    vllm_config = _make_vllm_config(
+        extra_config={
+            "cpu_checkpoint_interval": interval,
+            "cpu_dense_prefix_tokens": dense,
+        }
+    )
+    vllm_config.cache_config.prefix_cache_retention_interval = 16
+    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    with pytest.raises(ValueError, match="CPU checkpoint|cpu_dense_prefix"):
+        SchedulerOffloadConfig.from_spec(spec, vllm_config, kv_cache_config)
+
+
+def test_cpu_checkpoint_handoffs_keep_dense_periodic_shared_and_replay():
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda c: c._replace(
+            dense_prefix_tokens=16, cpu_checkpoint_interval=64, retention_interval=16
+        )
+    )
+    request = _make_partial_tail_request(scheduler, num_tokens=112)
+    request.shared_prefix_boundary = 48
+    _as_mock(scheduler.manager.prepare_store).side_effect = lambda keys, ctx, trigger: (
+        generate_store_output(keys)
+    )
+    handler = _on_handoff(scheduler)
+    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
+    boundaries = range(16, 113, 16)
+    handler._build_aligned_boundary_store_jobs(
+        {"req": [(1, pos, pos) for pos in boundaries]}, scheduler._req_status, sink
+    )
+    assert {job.src_spec.block_ids.item() for job in sink.jobs.values()} == {
+        16,
+        48,
+        64,
+        96,
+        112,
+    }
+
+
+@pytest.mark.parametrize(
+    "spec_name",
+    [
+        None,
+        "CPUOffloadingSpec",
+        "IndependentCPUOffloadingSpec",
+        "TieringOffloadingSpec",
+    ],
+)
+def test_active_only_binds_cpu_specs_to_all_pools(spec_name):
+    connector = object.__new__(OffloadingConnector)
+    extra = {"gpu_cache_policy": "active_only"}
+    if spec_name:
+        extra["spec_name"] = spec_name
+    connector._kv_transfer_config = SimpleNamespace(kv_connector_extra_config=extra)
+    pools = [SimpleNamespace(retain_idle_cache=True) for _ in range(2)]
+    manager = SimpleNamespace(block_pool=pools[0], block_pools=pools)
+    if spec_name == "TieringOffloadingSpec":
+        with pytest.raises(ValueError, match="requires CPU offloading"):
+            connector.bind_kv_cache_manager(manager)
+        assert all(p.retain_idle_cache for p in pools)
+    else:
+        connector.bind_kv_cache_manager(manager)
+        assert all(not p.retain_idle_cache for p in pools)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "prompt_budget", "already_computed", "limit", "expected"),
+    [
+        (100, 50, 64, None, 32),
+        (100, 50, 96, None, 0),
+        (100, 50, 97, None, 0),
+        (100, 50, 64, 16, 16),
+        (100, 100, 64, None, None),
+    ],
+)
+def test_short_conv_lookup_caps_long_prompts_at_replay_boundary(
+    request_runner,
+    monkeypatch,
+    prompt_tokens,
+    prompt_budget,
+    already_computed,
+    limit,
+    expected,
+):
+    def spec(block_size):
+        return AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], spec(16)),
+            make_kv_cache_group(
+                ["conv"],
+                ShortConvStateManager.layer_config(
+                    spec(4), sliding_window=4, max_in_flight_steps=2
+                ),
+            ),
+        ],
+        retention_interval=0,
+    )
+    runner.new_request(token_ids=list(range(prompt_tokens)), req_id="replay")
+    scheduler = runner.connector_scheduler
+    assert scheduler._conv_replay_alignment == 16
+    scheduler._independent_prompt_budget = prompt_budget
+    lookup = MagicMock(return_value=0)
+    monkeypatch.setattr(scheduler, "_lookup", lookup)
+    request = runner.scheduler.requests["replay"]
+    scheduler.get_num_new_matched_tokens(request, already_computed, limit)
+    assert lookup.call_args.args[1] == expected
