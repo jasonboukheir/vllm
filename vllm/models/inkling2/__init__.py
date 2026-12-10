@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2: platform-specific implementations live under `nvidia/`; configs,
+"""Inkling2: platform-specific implementations live under `nvidia/` and `xpu/`; configs,
 processing, quantization metadata and the DSpark speculator are shared."""
 
 from typing import TYPE_CHECKING
@@ -18,16 +18,16 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name == "Inkling2DSparkModel":
-        from .nvidia import dspark
+    from importlib import import_module
 
-        return dspark.Inkling2DSparkModel
-    if name == "Inkling2LoopForConditionalGeneration":
-        from .nvidia import loop
+    from vllm.platforms import current_platform
 
-        return loop.Inkling2LoopForConditionalGeneration
-    if name in __all__:
-        from .nvidia import model
-
-        return getattr(model, name)
+    modules = {
+        "Inkling2DSparkModel": "dspark",
+        "Inkling2LoopForConditionalGeneration": "loop",
+        "Inkling2ForConditionalGeneration": "model",
+    }
+    if name in modules:
+        platform = "xpu" if current_platform.is_xpu() else "nvidia"
+        return getattr(import_module(f".{platform}.{modules[name]}", __name__), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -263,6 +263,7 @@ class XPUPlatform(Platform):
     device_control_env_var: str = "ZE_AFFINITY_MASK"
     _kvarn_request_stable_xe2_validated = False
     supported_quantization: list[str] = [
+        "inkling2",
         "awq",
         "gptq",
         "moe_wna16",
