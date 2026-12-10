@@ -127,6 +127,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        early_sample_counts: bool = False,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -140,6 +141,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
+        self.sample_counts_event = (
+            torch.Event(blocking=True) if early_sample_counts else None
+        )
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -149,6 +153,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
 
+            # Compact-page ownership occasionally needs sample counts at a
+            # tile boundary. It never depends on logprobs or token transfers.
+            if self.sample_counts_event is not None:
+                self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+                self.sample_counts_event.record(copy_stream)
             self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
             self.logprobs_tensors: LogprobsTensors | None = None
             if sampler_output.logprobs_tensors is not None:
@@ -158,7 +167,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.num_nans: np.ndarray | None = None
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
-            self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+            if self.sample_counts_event is None:
+                self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
             self.num_drafted_tokens_per_req_np = (
                 async_copy_to_np(num_drafted_tokens_per_req)
                 if num_drafted_tokens_per_req is not None

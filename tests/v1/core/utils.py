@@ -89,6 +89,7 @@ def create_scheduler(
     ec_role: str | None = None,
     kv_cache_layer_config: KVCacheLayerConfig | None = None,
     mamba_layer_config: KVCacheLayerConfig | None = None,
+    kv_cache_config: KVCacheConfig | None = None,
     runner: RunnerOption = "auto",
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
@@ -240,16 +241,17 @@ def create_scheduler(
                 block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
             )
         )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,  # A large number of blocks to hold all requests
-        kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["layer"], kv_cache_layer_config)]
-        + (
-            [new_kv_cache_group(["mamba"], mamba_layer_config)]
-            if mamba_layer_config
-            else []
-        ),
-    )
+    if kv_cache_config is None:
+        kv_cache_config = KVCacheConfig(
+            num_blocks=num_blocks,  # A large number of blocks to hold all requests
+            kv_cache_tensors=[],
+            kv_cache_groups=[new_kv_cache_group(["layer"], kv_cache_layer_config)]
+            + (
+                [new_kv_cache_group(["mamba"], mamba_layer_config)]
+                if mamba_layer_config
+                else []
+            ),
+        )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:
         scheduler_cls = AsyncScheduler if async_scheduling else Scheduler

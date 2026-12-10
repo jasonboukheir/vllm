@@ -35,6 +35,7 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
+from vllm.platforms.interface import Platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
@@ -46,6 +47,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
+    get_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -67,6 +69,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCachePoolSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -759,7 +762,7 @@ def test_project_kv_cache_groups_to_worker():
     layer_b = new_kv_cache_layer(num_kv_heads=4)
 
     global_groups = [
-        new_kv_cache_group(["layer1", "layer2", "layer3"], layer_a),
+        new_kv_cache_group(["layer1", "layer2", "layer3"], layer_a, enable_kv_transfer=False),
     ]
     worker_spec = {"layer1": layer_a, "layer2": layer_a}
     projected = kv_cache_planning._project_kv_cache_groups_to_worker(
@@ -768,6 +771,7 @@ def test_project_kv_cache_groups_to_worker():
     assert len(projected) == 1
     assert projected[0].layer_names == ["layer1", "layer2"]
     assert uniform_spec(projected[0]) is layer_a.spec
+    assert not projected[0].enable_kv_transfer
 
     projected = kv_cache_planning._project_kv_cache_groups_to_worker(
         global_groups, {"layer4": layer_a}
@@ -775,6 +779,7 @@ def test_project_kv_cache_groups_to_worker():
     assert len(projected) == 1
     assert projected[0].layer_names == []
     assert projected[0].manager_config == global_groups[0].manager_config
+    assert not projected[0].enable_kv_transfer
 
     mixed_group = KVCacheGroup.from_layers(
         {"layer1": layer_a, "layer2": layer_b, "layer3": layer_a}
@@ -865,6 +870,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
+            cache_dtype="auto",
             prefix_cache_retention_interval=None,
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
@@ -2461,6 +2467,11 @@ def test_shrink_kv_cache_configs_keeps_tensors_and_checks_fit():
     )
     assert config.num_blocks == 10
     assert scheduler_config.num_blocks == 10
+    assert (
+        config.kv_cache_pools[0].num_blocks
+        == scheduler_config.kv_cache_pools[0].num_blocks
+        == 10
+    )
     assert config.kv_cache_tensors == [
         replace(tensor, size=tensor.size * 10 // 16) for tensor in tensors_before
     ]
@@ -2469,7 +2480,10 @@ def test_shrink_kv_cache_configs_keeps_tensors_and_checks_fit():
     with pytest.raises(ValueError, match="max seq len"):
         kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 4)
     kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 5)
-    assert config.num_blocks == 5
+    assert config.num_blocks == config.kv_cache_pools[0].num_blocks == 5
+    assert config.kv_cache_tensors == [
+        replace(tensor, size=tensor.size * 5 // 16) for tensor in tensors_before
+    ]
 
 
 def test_finalize_extensible_kv_cache_keeps_measured_count():
@@ -2501,6 +2515,44 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     )
     assert config.num_blocks == scheduler_config.num_blocks == 997
     assert vllm_config.cache_config.num_gpu_blocks == 997
+
+
+def test_finalize_kvarn_cache_preserves_recurrent_pool_and_draft_ratio():
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=64))
+    config.cache_config.cache_dtype = "kvarn_k4v2_g128_compact"
+    config.cache_config.kv_cache_layout = "LBHNC"
+    config.cache_config.enable_prefix_caching = False
+    config.scheduler_config.max_num_seqs = 4
+    groups = [
+        new_kv_cache_group(["target"], new_kv_cache_spec(block_size=16)),
+        new_kv_cache_group(["draft"], new_kv_cache_spec(block_size=32)),
+        new_kv_cache_group(
+            ["state"], new_mamba_layer(block_size=64, num_speculative_blocks=2)
+        ),
+    ]
+    worker = kv_cache_planning._get_independent_kv_cache_config(
+        config, groups, available_memory=4 * GiB_bytes
+    )
+    scheduler = generate_scheduler_kv_cache_config([worker])
+    recurrent_blocks = worker.num_blocks_for_group(2)
+    assert recurrent_blocks == 1 + 4 * 3
+    measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=5)]
+    assert (
+        kv_cache_planning.finalize_extensible_kv_cache(
+            config, [worker], scheduler, measured
+        )
+        == 5
+    )
+    for cache in (worker, scheduler):
+        assert [cache.num_blocks_for_group(i) for i in range(3)] == [
+            9,
+            5,
+            recurrent_blocks,
+        ]
+        for tensor in cache.kv_cache_tensors:
+            assert tensor.size == cache.num_blocks_of(tensor) * tensor.block_stride
 
 
 def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
@@ -2623,3 +2675,553 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     assert config.num_blocks == 10
     assert config.kv_cache_tensors[0] == host_tensor
     assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+def test_kv_cache_config_supports_independent_group_capacities():
+    """Physical cache pools may have different block counts."""
+    groups = [
+        new_kv_cache_group(["full"], new_kv_cache_spec(block_size=128)),
+        new_kv_cache_group(["mamba"], new_mamba_spec(block_size=1664)),
+    ]
+    config = KVCacheConfig(
+        num_blocks=10,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=130, group_ids=[0]),
+            KVCachePoolSpec(num_blocks=10, group_ids=[1]),
+        ],
+    )
+
+    assert config.num_blocks_for_group(0) == 130
+    assert config.num_blocks_for_group(1) == 10
+    assert config.pool_id_for_group(0) == 0
+    assert config.pool_id_for_group(1) == 1
+    assert config.num_blocks == 10
+    assert config.max_num_blocks == 130
+    assert config.has_independent_kv_cache_pools
+    other_worker = copy.deepcopy(config)
+    other_worker.kv_cache_pools[0].num_blocks -= 1
+    with pytest.raises(AssertionError, match="physical pool topology"):
+        generate_scheduler_kv_cache_config([config, other_worker])
+
+
+@pytest.mark.parametrize("explicit,num_blocks", [(False, 0), (False, -1), (True, 0)])
+def test_kv_cache_config_zero_capacity_only_for_implicit_metadata(explicit, num_blocks):
+    """Metadata can describe no allocated cache; explicit physical pools cannot."""
+    kwargs = dict(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["full"], new_kv_cache_spec())],
+        kv_cache_pools=(
+            [KVCachePoolSpec(num_blocks=num_blocks, group_ids=[0])]
+            if explicit
+            else None
+        ),
+    )
+    if not explicit and num_blocks == 0:
+        assert KVCacheConfig(**kwargs).num_blocks_for_group(0) == 0
+    else:
+        with pytest.raises(ValueError, match="at least one block"):
+            KVCacheConfig(**kwargs)
+
+
+def test_kv_cache_config_defaults_each_group_to_shared_capacity():
+    """Existing uniform-pool configurations retain their old behavior."""
+    groups = [
+        new_kv_cache_group(["full"], new_kv_cache_spec()),
+        new_kv_cache_group(["mamba"], new_mamba_spec()),
+    ]
+    config = KVCacheConfig(
+        num_blocks=10,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
+
+    assert config.num_blocks_for_group(0) == 10
+    assert config.num_blocks_for_group(1) == 10
+    assert config.pool_id_for_group(0) == 0
+    assert config.pool_id_for_group(1) == 0
+    assert not config.has_independent_kv_cache_pools
+
+
+@pytest.mark.parametrize(
+    "connector,spec_name,allowed",
+    [
+        ("NixlConnector", None, False),
+        ("MooncakeConnector", None, False),
+        ("OffloadingConnector", None, False),
+        ("SimpleCPUOffloadConnector", None, False),
+        ("MultiConnector", None, False),
+        ("OffloadingConnector", "IndependentCPUOffloadingSpec", True),
+        ("NixlConnector", "IndependentCPUOffloadingSpec", False),
+    ],
+)
+def test_independent_kv_cache_pools_require_pool_aware_connector(
+    connector, spec_name, allowed
+):
+    """Only the CPU backend that preserves pool identity may reuse these IDs."""
+    groups = [
+        new_kv_cache_group(["full"], new_kv_cache_spec(block_size=128)),
+        new_kv_cache_group(["mamba"], new_mamba_spec(block_size=512)),
+    ]
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=5, group_ids=[0]),
+            KVCachePoolSpec(num_blocks=3, group_ids=[1]),
+        ],
+    )
+    transfer = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_both",
+        kv_connector_extra_config={"spec_name": spec_name} if spec_name else {},
+    )
+    vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+
+    if allowed:
+        kv_cache_planning._validate_kv_transfer_pool_compat(vllm_config, [config])
+        return
+    with pytest.raises(NotImplementedError, match="independent KV cache pools"):
+        kv_cache_planning._validate_kv_transfer_pool_compat(vllm_config, [config])
+
+
+@pytest.mark.parametrize("target_bits,draft_bits", [(4, 4), (2, 2), (2, 4), (2, 16)])
+def test_kvarn_independent_pools_keep_compatible_layers_together(
+    target_bits, draft_bits
+):
+    """A distinct draft precision must not fragment every target/recurrent layer."""
+    from vllm.v1.attention.backends.kvarn_attn import KVarNAttentionBackend
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+    def attention(bits):
+        if bits == 16:
+            return new_kv_cache_spec(
+                block_size=128, num_kv_heads=4, head_size=256, dtype=torch.bfloat16
+            )
+        return KVarNAttentionBackend.customize_spec(
+            new_kv_cache_spec(
+                block_size=128,
+                num_kv_heads=4,
+                head_size=256,
+                dtype=torch.uint8,
+                kv_quant_mode=get_kv_quant_mode(f"kvarn_k4v{bits}_g128_compact"),
+            )
+        )
+
+    specs = {f"target.{i}": full_layer(attention(target_bits)) for i in range(16)}
+    specs["draft"] = full_layer(attention(draft_bits))
+    specs.update({f"mamba.{i}": new_mamba_layer(block_size=512) for i in range(48)})
+    original = specs.copy()
+    config = SimpleNamespace(
+        max_in_flight_tokens=128,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(max_model_len=512),
+        cache_config=SimpleNamespace(
+            cache_dtype=f"kvarn_k4v{target_bits}_g128_compact",
+            enable_prefix_caching=False,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=3, disable_hybrid_kv_cache_manager=False
+        ),
+        speculative_config=None,
+    )
+    groups = get_kv_cache_groups(config, specs)
+    assert sorted(len(g.layer_names) for g in groups) == (
+        [17, 48] if target_bits == draft_bits else [1, 16, 48]
+    )
+    assert specs == original
+    old_groups = [new_kv_cache_group([name], layer) for name, layer in specs.items()]
+    allocations = [
+        kv_cache_planning._get_independent_kv_cache_config(config, gs, 1 << 28)
+        for gs in (old_groups, groups)
+    ]
+    assert get_kv_cache_capacity(config, allocations[0]) == get_kv_cache_capacity(
+        config, allocations[1]
+    )
+    assert sum(t.size for t in allocations[0].kv_cache_tensors) == sum(
+        t.size for t in allocations[1].kv_cache_tensors
+    )
+
+
+@pytest.mark.parametrize("target_bits,draft_bits", [(4, 4), (2, 2), (2, 4), (2, 16)])
+@pytest.mark.parametrize("max_num_seqs", [1, 4])
+@pytest.mark.parametrize("override", [None, 2049, 4097, 4098])
+def test_kvarn_capacity_override_preserves_all_recurrent_slots(
+    target_bits, draft_bits, max_num_seqs, override
+):
+    """An attention-capacity override must still fund every scheduler slot."""
+    from vllm.v1.attention.backends.kvarn_attn import KVarNAttentionBackend
+    from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+    def attention(bits):
+        if bits == 16:
+            return new_kv_cache_spec(
+                block_size=128, num_kv_heads=4, head_size=256, dtype=torch.bfloat16
+            )
+        return KVarNAttentionBackend.customize_spec(
+            new_kv_cache_spec(
+                block_size=128,
+                num_kv_heads=4,
+                head_size=256,
+                dtype=torch.uint8,
+                kv_quant_mode=get_kv_quant_mode(f"kvarn_k4v{bits}_g128_compact"),
+            )
+        )
+
+    target, draft = attention(target_bits), attention(draft_bits)
+    mamba = new_mamba_layer(
+        block_size=262144,
+        shapes=((1_624_064,),),
+        dtypes=(torch.bfloat16,),
+        num_speculative_blocks=2,
+    )
+    specs = {f"target.{i}": full_layer(target) for i in range(16)}
+    specs["draft"] = full_layer(draft)
+    specs.update({f"mamba.{i}": mamba for i in range(48)})
+    config = SimpleNamespace(
+        max_in_flight_tokens=128,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(
+            max_model_len=262144,
+            original_max_model_len=262144,
+            supports_kv_cache_grouping=False,
+        ),
+        cache_config=SimpleNamespace(
+            enable_extensible_kv_cache=False,
+            cache_dtype=f"kvarn_k4v{target_bits}_g128_compact",
+            enable_prefix_caching=False,
+            num_gpu_blocks_override=override,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, tensor_parallel_size=1
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs, disable_hybrid_kv_cache_manager=False
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        num_reprefillable_tokens=0,
+        num_prefill_lookahead_tokens=0,
+    )
+    attention_page_bytes = 16 * target.page_size_bytes + draft.page_size_bytes
+    recurrent_bytes = (max_num_seqs * 3 + 1) * 48 * mamba.spec.page_size_bytes
+    available = (2 * 2048 + 1) * attention_page_bytes + recurrent_bytes
+    if override == 4098:
+        with pytest.raises(ValueError, match="exceeds profiled KV cache memory"):
+            get_kv_cache_configs(config, [specs], [available])
+        return
+    allocation = get_kv_cache_configs(config, [specs], [available])[0]
+    attention_blocks = 4097 if override is None else override
+    for group_id, group in enumerate(allocation.kv_cache_groups):
+        expected = (
+            max_num_seqs * 3 + 1
+            if group.manager_cls is MambaManager
+            else attention_blocks
+        )
+        assert allocation.num_blocks_for_group(group_id) == expected
+    assert sum(tensor.size for tensor in allocation.kv_cache_tensors) == (
+        attention_blocks * attention_page_bytes + recurrent_bytes
+    )
+
+
+@pytest.mark.parametrize("with_sliding_draft", [False, True])
+def test_kvarn_hybrid_config_sizes_independent_pools_by_token_capacity(
+    with_sliding_draft,
+):
+    """KVarN tiles and Mamba states retain their natural page geometry."""
+    groups = [
+        new_kv_cache_group(["full.0", "full.1"], new_kv_cache_spec(block_size=128)),
+        new_kv_cache_group(["mamba.0"], new_mamba_layer(block_size=512)),
+    ]
+    if with_sliding_draft:
+        groups.append(
+            new_kv_cache_group(
+                ["draft.0"],
+                new_sliding_window_layer(block_size=128, sliding_window=128),
+            )
+        )
+    vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(max_model_len=512),
+        cache_config=SimpleNamespace(
+            cache_dtype="kvarn_k4v4_g128",
+            enable_prefix_caching=False,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=3),
+        max_in_flight_tokens=128,
+    )
+
+    blocks_per_request = [
+        group.max_allocated_blocks_per_request(vllm_config)
+        for group in groups
+    ]
+    bytes_per_request = sum(
+        group.page_size_bytes * blocks
+        for group, blocks in zip(groups, blocks_per_request)
+    )
+    null_bytes = sum(
+        group.page_size_bytes for group in groups
+    )
+
+    config = kv_cache_planning._get_independent_kv_cache_config(
+        vllm_config,
+        groups,
+        available_memory=bytes_per_request * 3 + null_bytes,
+    )
+
+    expected_pool_blocks = [blocks * 3 + 1 for blocks in blocks_per_request]
+    assert [pool.num_blocks for pool in config.kv_cache_pools or []] == (
+        expected_pool_blocks
+    )
+    assert config.num_blocks == min(expected_pool_blocks)
+    assert [tensor.pool_id for tensor in config.kv_cache_tensors] == list(
+        range(len(groups))
+    )
+    assert [tensor.size for tensor in config.kv_cache_tensors] == [
+        group.page_size_bytes * count
+        for group, count in zip(groups, expected_pool_blocks)
+    ]
+    assert sum(tensor.size for tensor in config.kv_cache_tensors) == (
+        bytes_per_request * 3 + null_bytes
+    )
+    assert kv_cache_planning._max_memory_usage_bytes_from_groups(
+        kv_cache_planning.DefaultKVCacheConfigBuilder(), vllm_config, groups
+    ) == bytes_per_request + 2 * sum(
+        group.page_size_bytes * count
+        for group, count in zip(groups[1:], blocks_per_request[1:])
+    )
+
+    if with_sliding_draft:
+        larger = kv_cache_planning._get_independent_kv_cache_config(
+            vllm_config,
+            groups,
+            available_memory=bytes_per_request * 6 + null_bytes,
+        )
+        assert larger.num_blocks_for_group(0) > config.num_blocks_for_group(0)
+        assert larger.num_blocks_for_group(1) == config.num_blocks_for_group(1)
+        assert larger.num_blocks_for_group(2) == config.num_blocks_for_group(2)
+
+
+@pytest.mark.parametrize("max_num_seqs", [1, 4])
+@pytest.mark.parametrize("cache_mode,state_blocks", [("none", 3), ("align", 4)])
+def test_kvarn_estimated_context_fits_concurrent_recurrent_reservation(
+    max_num_seqs, cache_mode, state_blocks
+):
+    """Auto-fit must leave the recurrent slots that allocation actually reserves."""
+    attention = new_kv_cache_spec(block_size=128)
+    mamba = new_mamba_spec(
+        block_size=8192,
+        shapes=((attention.page_size_bytes // 4,),),
+        dtypes=(torch.float32,),
+    )
+    groups = [
+        new_kv_cache_group(["full"], attention),
+        new_kv_cache_group(["mamba"], mamba_layer(mamba, enable_prefix_caching=cache_mode == "align")),
+    ]
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(max_model_len=8192),
+        cache_config=SimpleNamespace(
+            cache_dtype="kvarn_k4v4_g128_compact",
+            enable_prefix_caching=cache_mode == "align",
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        max_in_flight_tokens=128,
+    )
+    # Eight usable attention pages, all recurrent slots, and one null per pool.
+    available = (8 + max_num_seqs * state_blocks + 2) * attention.page_size_bytes
+    null_bytes = attention.page_size_bytes + mamba.page_size_bytes
+    estimated = kv_cache_planning._estimate_max_model_len_from_groups(
+        kv_cache_planning.DefaultKVCacheConfigBuilder(),
+        config,
+        groups,
+        available - null_bytes,
+    )
+    assert estimated == 1024
+    assert config.model_config.max_model_len == 8192
+    config.model_config.max_model_len = estimated
+    allocated = kv_cache_planning._get_independent_kv_cache_config(
+        config, groups, available
+    )
+    assert allocated.num_blocks_for_group(0) == 9
+    assert allocated.num_blocks_for_group(1) == 1 + max_num_seqs * state_blocks
+    config.model_config.max_model_len += 128
+    with pytest.raises(ValueError, match="Insufficient attention KV cache"):
+        kv_cache_planning._get_independent_kv_cache_config(config, groups, available)
+
+
+@pytest.mark.parametrize("enable_caching", [False, True])
+@pytest.mark.parametrize("offload_reserve", [None, "unspecified", 0, 1, 3, 40])
+@pytest.mark.parametrize("spare_checkpoints", [0, 1, 3, 4, 7])
+def test_kvarn_prefix_checkpoint_reserve_preserves_full_context(
+    enable_caching, offload_reserve, spare_checkpoints
+):
+    attention = new_kv_cache_spec(block_size=128)
+    mamba = new_mamba_spec(
+        block_size=128,
+        shapes=((attention.page_size_bytes,),),
+        dtypes=(torch.float32,),
+    )
+    groups = [
+        new_kv_cache_group(["full"], attention),
+        new_kv_cache_group(["mamba"], mamba_layer(mamba, enable_prefix_caching=True)),
+    ]
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(max_model_len=1024),
+        cache_config=SimpleNamespace(
+            cache_dtype="kvarn_k4v2_g128_compact",
+            enable_prefix_caching=enable_caching,
+            prefix_cache_retention_interval=0,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        max_in_flight_tokens=128,
+        kv_transfer_config=(
+            KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "IndependentCPUOffloadingSpec",
+                    **(
+                        {"recurrent_state_reserve_blocks": offload_reserve}
+                        if isinstance(offload_reserve, int)
+                        else {}
+                    ),
+                },
+            )
+            if offload_reserve is not None
+            else None
+        ),
+    )
+    # Eight attention pages preserve the full context. Sixteen recurrent
+    # blocks serve four active requests; cached checkpoints need spare slots.
+    available = (
+        9 * attention.page_size_bytes + (17 + spare_checkpoints) * mamba.page_size_bytes
+    )
+    allocation = kv_cache_planning._get_independent_kv_cache_config(
+        config, groups, available
+    )
+    limit = (
+        4
+        if offload_reserve is None
+        else (offload_reserve if isinstance(offload_reserve, int) else 0)
+    )
+    retained = min(4, limit, spare_checkpoints) if enable_caching else 0
+    assert allocation.num_blocks_for_group(1) == 17 + retained
+    assert allocation.num_blocks_for_group(0) == 9 + 4 * (spare_checkpoints - retained)
+    assert (allocation.num_blocks_for_group(0) - 1) * 128 >= 1024
+    assert sum(t.size for t in allocation.kv_cache_tensors) == available
+
+
+@pytest.mark.parametrize("max_model_len", [128, 8192, 65536])
+def test_mamba_none_pool_cost_is_constant_with_context_length(max_model_len):
+    spec = MambaSpec(
+        block_size=max_model_len,
+        shapes=((1_603_584,),),
+        dtypes=(torch.bfloat16,),
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+    )
+
+    group = new_kv_cache_group(["state"], mamba_layer(spec, num_speculative_blocks=0))
+    assert group.max_allocated_blocks_per_request(vllm_config) == 1
+    assert group.max_num_blocks_per_req(vllm_config, max_model_len) == 1
+
+
+def test_kvarn_hybrid_alignment_shares_logical_boundary_not_physical_page():
+    cache_config = SimpleNamespace(
+        cache_dtype="kvarn_k4v4_g128",
+        block_size=128,
+        mamba_block_size=8192,
+        enable_prefix_caching=True,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(),
+    )
+
+    Platform._align_hybrid_block_size(vllm_config, SimpleNamespace())
+
+    assert cache_config.block_size == 128
+    assert cache_config.mamba_block_size == 128
+
+
+def test_kvarn_hybrid_non_align_mode_preserves_mamba_logical_block_size():
+    cache_config = SimpleNamespace(
+        cache_dtype="kvarn_k4v4_g128",
+        block_size=128,
+        mamba_block_size=8192,
+        enable_prefix_caching=False,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(),
+    )
+
+    Platform._align_hybrid_block_size(vllm_config, SimpleNamespace())
+
+    assert cache_config.block_size == 128
+    assert cache_config.mamba_block_size == 8192
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "is_hybrid", "expected_calls"),
+    [
+        ("kvarn_k4v4_g128_compact", True, ["hybrid"]),
+        ("kvarn_k4v4_g128_compact", False, ["heterogeneous"]),
+        ("auto", True, ["hybrid", "heterogeneous"]),
+    ],
+)
+def test_kvarn_hybrid_skips_shared_pool_heterogeneous_alignment(
+    monkeypatch, cache_dtype, is_hybrid, expected_calls
+):
+    """Independent KVarN pools must retain their natural page geometry."""
+    calls = []
+    monkeypatch.setattr(
+        Platform,
+        "_find_non_ssm_backends",
+        classmethod(lambda cls, vllm_config: [SimpleNamespace()]),
+    )
+    monkeypatch.setattr(
+        Platform,
+        "_align_hybrid_block_size",
+        classmethod(lambda cls, vllm_config, backend: calls.append("hybrid")),
+    )
+    monkeypatch.setattr(
+        Platform,
+        "_align_heterogeneous_kv_block_size",
+        classmethod(lambda cls, vllm_config, backend: calls.append("heterogeneous")),
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            user_specified_block_size=True,
+            block_size=128,
+            cache_dtype=cache_dtype,
+            kv_cache_dtype_skip_layers=["sliding_window"],
+        ),
+        model_config=SimpleNamespace(is_hybrid=is_hybrid),
+    )
+
+    Platform.update_block_size_for_backend(vllm_config)
+
+    assert calls == expected_calls

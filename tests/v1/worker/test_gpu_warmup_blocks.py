@@ -111,8 +111,8 @@ def _make_runner(
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=kv_cache_groups, num_blocks=1024
+        kv_cache_config=KVCacheConfig(
+            kv_cache_groups=kv_cache_groups, kv_cache_tensors=[], num_blocks=1024
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=num_lookahead_tokens,

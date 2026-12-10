@@ -661,6 +661,16 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             self._external_weight_charges.track(),
         ):
+            cache_dtype = self.cache_config.cache_dtype
+            if isinstance(cache_dtype, str) and cache_dtype.startswith("kvarn_"):
+                # A worker owns one model at a time. KVarN keeps cross-layer
+                # allocator/scratch state at process scope, so discard the prior
+                # model generation immediately before constructing its replacement.
+                from vllm.v1.attention.backends.kvarn_attn import (
+                    KVarNAttentionImpl,
+                )
+
+                KVarNAttentionImpl.reset_process_state()
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
         if self._external_weight_charges.fallback_bytes:
@@ -802,6 +812,24 @@ class Worker(WorkerBase):
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
 
+            # Materialize KVarN's lazy tail pools and scratch inside the measured
+            # profile window. Otherwise first use can be mischarged as graph
+            # memory and the same allocation is effectively counted twice.
+            cache_dtype = self.cache_config.cache_dtype
+            if (
+                isinstance(cache_dtype, str)
+                and cache_dtype.startswith("kvarn_")
+                and not cache_dtype.startswith("kvarn_mla")
+                and not getattr(self.vllm_config.model_config, "use_mla", False)
+            ):
+                from vllm.v1.attention.backends.kvarn_attn import (
+                    KVarNAttentionImpl,
+                )
+
+                for impl in KVarNAttentionImpl._all_impls:
+                    impl._ensure_pool(self.device)
+                torch.accelerator.synchronize(self.device)
+
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
         # ROCm is included: #44825 moved the profiler to
@@ -849,6 +877,12 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+
+        # KVarN's fp16 tail pools (and the rest of its lazy state) are now
+        # materialized INSIDE the profiling window above, so their memory is
+        # measured for real and already part of non_kv_cache_memory — no
+        # arithmetic reservation needed here (the old explicit pool_bytes
+        # subtraction would double-count it).
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -1066,7 +1100,7 @@ class Worker(WorkerBase):
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
-        self.cache_config.num_gpu_blocks = num_blocks
+        self.cache_config.num_gpu_blocks = self.model_runner.kv_cache_config.num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.

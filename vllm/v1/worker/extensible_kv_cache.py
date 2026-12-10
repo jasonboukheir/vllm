@@ -132,6 +132,10 @@ class ExtensibleKVCache:
             export_handle_types=export_handle_types,
         )
 
+    @property
+    def device(self) -> torch.device:
+        return self.buffer.device
+
     def _segments(
         self, tensors: list[KVCacheTensor], layout: KVCacheLayout
     ) -> tuple[list[int], list[int]]:
@@ -270,7 +274,7 @@ class ExtensibleKVCache:
         """Fold the allocated transient since peak tracking last restarted
         into reserved_headroom_bytes; returns the allocator stats."""
         torch.accelerator.synchronize()
-        stats = torch.accelerator.memory_stats(self.buffer.device)
+        stats = torch.accelerator.memory_stats(self.device)
         self.reserved_headroom_bytes = max(
             self.reserved_headroom_bytes,
             stats.get("allocated_bytes.all.peak", 0)
@@ -286,7 +290,7 @@ class ExtensibleKVCache:
         a share of the headroom, never below what is already committed nor
         above the capacity.
         """
-        free_memory, _ = device_memory_info(self.buffer.device)
+        free_memory, _ = device_memory_info(self.device)
         headroom = free_memory + self.physical_bytes
         reserve = max(
             self.reserved_headroom_bytes,
@@ -357,6 +361,7 @@ class ExtensibleKVCache:
                 committed.append(
                     KVCacheTensor(
                         size=size,
+                        pool_id=tensor.pool_id,
                         layers=[layer_name],
                         layer_stride=num_blocks * tensor.block_stride,
                         block_stride=tensor.block_stride,
@@ -388,10 +393,12 @@ class ExtensibleKVCache:
         the cap (None). At the cap it releases cached segments before growing,
         rather than taking memory other allocations need."""
         self.torch_memory_limit = num_bytes
-        total = torch.accelerator.get_memory_info(self.buffer.device)[1]
+        total = torch.accelerator.get_memory_info(self.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
-        torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        torch.get_device_module(self.device).set_per_process_memory_fraction(
+            fraction, self.device
+        )
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
@@ -400,6 +407,170 @@ class ExtensibleKVCache:
             self.set_torch_memory_limit(None)
         self.buffer.free()
         self.num_committed_blocks = 0
+
+
+class PooledExtensibleKVCache(ExtensibleKVCache):
+    """Grow full-attention pools in token quanta. Keep bounded state pools sized
+    for the configured concurrent requests throughout warmup and serving.
+    """
+
+    def __init__(
+        self,
+        config: KVCacheConfig,
+        device: torch.device,
+        layout: KVCacheLayout,
+        export_handle_types: int = 0,
+    ) -> None:
+        self._is_block_outermost = layout.is_block_outermost
+        self.config = copy.copy(config)
+        assert config.kv_cache_pools is not None
+        self.pool_specs = config.kv_cache_pools
+        self.pools = [
+            ExtensibleKVCache(
+                self._projection(config, i), device, layout, export_handle_types
+            )
+            for i in range(len(config.kv_cache_pools))
+        ]
+        self.capacity_blocks = config.extensible_capacity
+        self.bytes_per_block = sum(
+            pool.bytes_per_block * spec.blocks_per_quantum
+            for pool, spec in zip(self.pools, config.kv_cache_pools, strict=True)
+        )
+        self.reserved_headroom_bytes = self.torch_reserve_growth_bytes = 0
+        self.warmup_committable_blocks = 0
+        self.torch_memory_limit = None
+
+    @property
+    def device(self) -> torch.device:
+        return self.pools[0].device
+
+    @staticmethod
+    def _projection(config: KVCacheConfig, index: int) -> KVCacheConfig:
+        # Keep group IDs global for attention backend and block-size lookup.
+        view = copy.copy(config)
+        view.num_blocks = config.num_blocks_for_pool(index)
+        view.kv_cache_tensors = [
+            t for t in config.kv_cache_tensors if t.pool_id == index
+        ]
+        return view
+
+    def allocate_pool(self, pool_id: int, size: int) -> torch.Tensor:
+        pool = self.pools[pool_id]
+        tensor = pool.allocate(size)
+        if not self.pool_specs[pool_id].blocks_per_quantum:
+            pool.commit(pool.capacity_blocks)
+        return tensor
+
+    def warmup_blocks_for_pool(self, pool_id: int) -> int:
+        return self.config.resized_pool_counts(self.warmup_committable_blocks)[pool_id]
+
+    def ensure_pool_blocks(self, pool_id: int, count: int) -> None:
+        if count > self.warmup_blocks_for_pool(pool_id):
+            raise ValueError(f"Warmup exceeds KV pool {pool_id} block budget")
+        self.pools[pool_id].commit(count)
+
+    def blocks_for_pool(self, pool_id: int) -> int:
+        return self.pools[pool_id].num_committed_blocks
+
+    @property
+    def num_committed_blocks(self) -> int:
+        return min(
+            1 + (pool.num_committed_blocks - 1) // spec.blocks_per_quantum
+            for pool, spec in zip(self.pools, self.pool_specs, strict=True)
+            if spec.blocks_per_quantum
+        )
+
+    def commit(
+        self, num_blocks: int, defragment: bool = False, shrink: bool = False
+    ) -> None:
+        for pool, count in zip(
+            self.pools, self.config.resized_pool_counts(num_blocks), strict=True
+        ):
+            pool.commit(count, defragment, shrink)
+
+    @property
+    def physical_bytes(self) -> int:
+        return sum(pool.physical_bytes for pool in self.pools)
+
+    def physical_bytes_for(self, num_blocks: int) -> int:
+        if num_blocks == 0:
+            # A zero fit reports exhaustion to the engine before it commits.
+            return 0
+        return sum(
+            pool.physical_bytes_for(n)
+            for pool, n in zip(
+                self.pools, self.config.resized_pool_counts(num_blocks), strict=True
+            )
+        )
+
+    def blocks_within(self, num_bytes: int) -> int:
+        low, high = 0, self.capacity_blocks
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.physical_bytes_for(mid) <= num_bytes:
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def committed_kv_cache_tensors(
+        self, config: KVCacheConfig, layout: KVCacheLayout, num_blocks: int
+    ) -> list[KVCacheTensor]:
+        tensors = []
+        for i, (pool, count) in enumerate(
+            zip(self.pools, self.config.resized_pool_counts(num_blocks), strict=True)
+        ):
+            tensors.extend(
+                pool.committed_kv_cache_tensors(
+                    self._projection(config, i), layout, count
+                )
+            )
+        return tensors
+
+    def committed_views(
+        self,
+        config: KVCacheConfig,
+        layout: KVCacheLayout,
+        kernel_block_sizes: list[int] | None = None,
+    ) -> dict[str, torch.Tensor] | None:
+        if not layout.is_block_compact:
+            return None
+        views = {}
+        for i, pool in enumerate(self.pools):
+            committed = pool.committed_views(
+                self._projection(config, i), layout, kernel_block_sizes
+            )
+            assert committed is not None
+            views.update(committed)
+        return views
+
+    def release_physical(self) -> None:
+        for pool in self.pools:
+            pool.release_physical()
+
+    def recommit(self) -> None:
+        for pool in self.pools:
+            pool.recommit()
+
+    def free(self) -> None:
+        if self.torch_memory_limit is not None:
+            self.set_torch_memory_limit(None)
+        for pool in self.pools:
+            pool.free()
+
+
+def create_extensible_kv_cache(
+    kv_cache_config: KVCacheConfig,
+    device: torch.device,
+    layout: KVCacheLayout,
+    export_handle_types: int = 0,
+) -> ExtensibleKVCache:
+    cls = (
+        PooledExtensibleKVCache
+        if kv_cache_config.has_independent_kv_cache_pools
+        else ExtensibleKVCache
+    )
+    return cls(kv_cache_config, device, layout, export_handle_types)
 
 
 def registers_kv_cache_memory(vllm_config: "VllmConfig") -> bool:
@@ -451,6 +622,20 @@ def pad_kv_cache_segments(
     if not layout.is_block_compact:
         assert not registers_memory, f"{layout.name} has no per-layer segments."
         return kv_cache_config
+    if kv_cache_config.has_independent_kv_cache_pools:
+        padded = copy.copy(kv_cache_config)
+        padded.kv_cache_tensors = []
+        assert kv_cache_config.kv_cache_pools is not None
+        for i in range(len(kv_cache_config.kv_cache_pools)):
+            view = PooledExtensibleKVCache._projection(kv_cache_config, i)
+            padded.kv_cache_tensors.extend(
+                _pad_layer_segments(view, granule).kv_cache_tensors
+            )
+        return padded
+    return _pad_layer_segments(kv_cache_config, granule)
+
+
+def _pad_layer_segments(kv_cache_config: KVCacheConfig, granule: int) -> KVCacheConfig:
     num_blocks = kv_cache_config.num_blocks
     tensors = kv_cache_config.kv_cache_tensors
     assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
@@ -509,7 +694,7 @@ def extend_kv_cache(
     kv_cache = runner.extensible_kv_cache
     assert kv_cache is not None
     kv_cache_config = copy.copy(kv_cache_config)
-    kv_cache_config.num_blocks = num_blocks
+    kv_cache_config.resize_pools(num_blocks)
     # Connectors that derive geometry from the config must see the committed
     # storages the rebuilt views will have.
     kv_cache_config.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(
@@ -542,7 +727,7 @@ def extend_kv_cache(
         defragment=registers_kv_cache_memory(runner.vllm_config),
         shrink=True,
     )
-    runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
+    runner.kv_cache_config.resize_pools(num_blocks)
     logger.info(
         "Extended KV cache to %d blocks (%.2f GiB).",
         kv_cache.num_committed_blocks,
@@ -718,7 +903,7 @@ def measure_kv_cache_blocks(
         format_gib(transient_peak),
         format_gib(kv_cache.torch_reserve_growth_bytes),
         num_blocks,
-        format_gib(num_blocks * kv_cache.bytes_per_block),
+        format_gib(kv_cache.physical_bytes_for(num_blocks)),
         format_gib(requested_memory),
         format_gib(torch_memory_limit),
     )
@@ -780,7 +965,7 @@ def _release_for_weight_update(
     fail_if_short: bool,
 ) -> bool:
     """Whether kv_cache was released to fit the update; see the caller."""
-    if not kv_cache.buffer.physical_bytes:
+    if not kv_cache.physical_bytes:
         # Released by sleep or release_kv_cache_memory(), which also restores it.
         return False
     layer_bytes = max_layer_reload_bytes(model)

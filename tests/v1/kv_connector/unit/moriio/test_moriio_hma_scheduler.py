@@ -96,11 +96,13 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._attn_group_ids: list[int] = [0]
         self._num_ssm_scratch_blocks = 0
         self._mamba_align_block_size = None
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         self._mamba_block_size = 16
         self._is_hma_required = False
         self.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[None, None],
+            pool_id_for_group=lambda gid: gid,
+            transfer_group_ids=(0, 1),
             select_transfer_block_ids=lambda block_ids: tuple(block_ids),
             hash_block_size=16,
         )
@@ -413,7 +415,7 @@ def _group_kv_cache_layers(layers: dict[str, KVCacheLayerConfig]) -> KVCacheConf
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=None,
         cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
+            cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
         ),
     )
     groups = get_kv_cache_groups(vllm_config, layers)
@@ -489,9 +491,11 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
         assert local == [[], [], []]
 
     output = SchedulerOutput.make_empty()
-    output.new_block_ids_to_zero = [100, 101, 102, 300]
+    output.new_block_ids_to_zero = [(1, [100, 101, 102]), (2, [300])]
     consumer.build_connector_meta(output)
-    expected_zero = [102] if external_tokens else [100, 101, 102, 300]
+    expected_zero = (
+        [(1, [102]), (2, [])] if external_tokens else [(1, [100, 101, 102]), (2, [300])]
+    )
     assert output.new_block_ids_to_zero == expected_zero
 
 
@@ -501,6 +505,7 @@ def test_read_blocks_routes_each_hybrid_layer_to_its_group():
         mode=MoRIIOMode.READ,
         world_size=1,
         _has_mamba=True,
+        _read_attn_group_ids=(1, 2),
         _num_attn_transfer_groups=2,
         _num_mamba_transfer_groups=1,
         _hybrid_payload_index_by_layer={"mla.0": 0, "tail.0": 1, "kda.0": 2},
@@ -548,7 +553,7 @@ def test_read_blocks_routes_each_hybrid_layer_to_its_group():
         "tail.0": ([300], [50]),
         "kda.0": ([200], [90]),
     }
-    assert worker._recving_local_blocks["req"] == [100, 101, 300]
+    assert worker._recving_local_blocks["req"] == [(1, 100), (1, 101), (2, 300)]
 
 
 def test_read_blocks_without_destination_only_releases_the_producer():
@@ -1226,21 +1231,46 @@ def test_update_state_drops_decode_recompute_tail_block(
     assert sched._req_kv_params["req"]["remote_block_ids"] == remote_blocks
 
     output = SchedulerOutput.make_empty()
-    output.new_block_ids_to_zero = None if zero_ids is None else list(zero_ids)
+    output.new_block_ids_to_zero = (
+        None if zero_ids is None else [(0, list(zero_ids)), (2, list(zero_ids))]
+    )
     before = asdict(output)
     meta = sched.build_connector_meta(output)
     assert meta.reqs_to_recv["req"].local_block_ids == expected_blocks
     if external_tokens and zero_ids:
         before["new_block_ids_to_zero"] = [
-            b for b in zero_ids if b not in expected_blocks[0]
+            (0, [b for b in zero_ids if b not in expected_blocks[0]]),
+            (2, zero_ids),
         ]
     assert asdict(output) == before
 
     # A later local allocation of the same pages must still be zeroed.
-    output.new_block_ids_to_zero = [100, 101, 102]
+    output.new_block_ids_to_zero = [(0, [100, 101, 102])]
     meta = sched.build_connector_meta(output)
     assert not meta.reqs_to_recv
-    assert output.new_block_ids_to_zero == [100, 101, 102]
+    assert output.new_block_ids_to_zero == [(0, [100, 101, 102])]
+
+
+@pytest.mark.parametrize("shared_pool", [False, True])
+def test_hybrid_read_zeroing_uses_global_group_ids_after_transfer_filtering(
+    shared_pool,
+):
+    sched = _make_read_scheduler()
+    sched.kv_cache_config.transfer_group_ids = (2, 1)
+    if shared_pool:
+        sched.kv_cache_config.pool_id_for_group = lambda gid: 0
+    request = _make_read_request([[10], [91]])
+    sched._reqs_need_recv["req"] = (request, [[101], [202]])
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [(0, [101]), (2, [101, 102])]
+
+    meta = sched.build_connector_meta(output)
+
+    assert output.new_block_ids_to_zero == [
+        (0, [] if shared_pool else [101]),
+        (2, [102]),
+    ]
+    assert meta.unzeroed_read_block_ids == {(2, 101)}
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1279,7 +1309,7 @@ def test_read_meta_orders_reads_after_stream_work(
     )
     output = SchedulerOutput.make_empty()
     output.has_sync_kv_loads = num_external_tokens > 0
-    output.new_block_ids_to_zero = zero_ids
+    output.new_block_ids_to_zero = None if zero_ids is None else [(0, zero_ids)]
     output.kv_cache_block_copies = copies
 
     meta = scheduler.build_connector_meta(output)
@@ -1314,7 +1344,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
     output = SchedulerOutput.make_empty()
     output.has_sync_kv_loads = True
     output.num_scheduled_tokens = {"req": num_scheduled_tokens}
-    output.new_block_ids_to_zero = [100, 101, 102]
+    output.new_block_ids_to_zero = [(1, [100, 101, 102])]
 
     meta = scheduler.build_connector_meta(output)
 
@@ -1329,14 +1359,14 @@ def _mixed_precision_read_step(scheduler, local_block_ids):
     )
     step = SchedulerOutput.make_empty()
     step.has_sync_kv_loads = True
-    step.new_block_ids_to_zero = list(local_block_ids)
+    step.new_block_ids_to_zero = [(0, list(local_block_ids))]
     return step, scheduler.build_connector_meta(step)
 
 
 def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
     worker = _FakeWorker(
         _has_mamba=False,
-        _recving_local_blocks={"req": dst_block_ids},
+        _recving_local_blocks={"req": [(0, bid) for bid in dst_block_ids]},
         _invalid_block_ids=set(),
         _unzeroed_read_block_ids=meta.unzeroed_read_block_ids,
         _failed_read_block_ids_to_zero=set(),
@@ -1367,14 +1397,14 @@ def test_failed_read_destinations_are_zeroed_in_the_next_step(
         _mixed_precision_mla_kv_cache_config(block_size=64),
     )
     read_step, meta = _mixed_precision_read_step(scheduler, [100, 101, 102])
-    assert read_step.new_block_ids_to_zero == [102]
+    assert read_step.new_block_ids_to_zero == [(0, [102])]
     _report_read_result(scheduler, meta, [100, 101], read_failed)
     next_step = SchedulerOutput.make_empty()
-    next_step.new_block_ids_to_zero = [300]
+    next_step.new_block_ids_to_zero = [(0, [300])]
 
     scheduler.build_connector_meta(next_step)
 
-    assert next_step.new_block_ids_to_zero == expected_zero_ids
+    assert next_step.new_block_ids_to_zero == [(0, expected_zero_ids)]
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1389,8 +1419,8 @@ def test_failed_read_destination_reused_by_a_read_is_not_zeroed():
 
     next_step, next_meta = _mixed_precision_read_step(scheduler, [100, 300, 301])
 
-    assert next_step.new_block_ids_to_zero == [301, 101]
-    assert next_meta.unzeroed_read_block_ids == {100, 300}
+    assert next_step.new_block_ids_to_zero == [(0, [301, 101])]
+    assert next_meta.unzeroed_read_block_ids == {(0, 100), (0, 300)}
 
 
 def test_update_state_pairs_shorter_local_blocks_with_remote_suffix():

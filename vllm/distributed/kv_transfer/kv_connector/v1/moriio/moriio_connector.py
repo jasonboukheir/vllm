@@ -792,7 +792,7 @@ class MoRIIOConnectorScheduler:
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds]] = {}
         self._reqs_need_save: dict[ReqId, tuple[Request, BlockIds]] = {}
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         self._reqs_need_abort: dict[ReqId, ReqMeta] = {}
         # Snapshot of kv_transfer_params for chunked prefill recovery.
         self._req_kv_params: dict[ReqId, dict] = {}
@@ -1497,19 +1497,31 @@ class MoRIIOConnectorScheduler:
     def _compute_stream_writes_read_destinations(
         self, scheduler_output: SchedulerOutput
     ) -> bool:
+        if not self._reqs_need_recv or not scheduler_output.has_sync_kv_loads:
+            return False
+        pool_id = self.kv_cache_config.pool_id_for_group
+        transfer_ids = self.kv_cache_config.transfer_group_ids
+        group_ids = tuple(
+            transfer_ids[i] for i in (*self._attn_group_ids, *self._mamba_group_ids)
+        )
         read_dst_block_ids = {
-            block_id
-            for _, block_ids in self._reqs_need_recv.values()
-            for group in block_ids
-            for block_id in group
+            (pool_id(group_id), bid)
+            for _, groups in self._reqs_need_recv.values()
+            for group_id, ids in zip(group_ids, groups)
+            for bid in ids
         }
         if not read_dst_block_ids:
             return False
-        if not scheduler_output.has_sync_kv_loads:
-            return False
         stream_written_block_ids = {
-            *(scheduler_output.new_block_ids_to_zero or ()),
-            *(c.dst_block_id for c in scheduler_output.kv_cache_block_copies or ()),
+            *(
+                (pool_id(gid), bid)
+                for gid, ids in scheduler_output.new_block_ids_to_zero or ()
+                for bid in ids
+            ),
+            *(
+                (pool_id(c.group_id), c.dst_block_id)
+                for c in scheduler_output.kv_cache_block_copies or ()
+            ),
         }
         if not read_dst_block_ids.isdisjoint(stream_written_block_ids):
             return True
@@ -1590,32 +1602,39 @@ class MoRIIOConnectorScheduler:
                 kv_transfer_params=kv_params,
             )
         if self.mode == MoRIIOMode.READ:
-            new_block_ids_to_zero = scheduler_output.new_block_ids_to_zero
+            zero_groups = scheduler_output.new_block_ids_to_zero
             if self._failed_read_block_ids_to_zero:
-                # Failed reads left these destinations unzeroed, and the
-                # scheduler may recompute into them.
-                new_block_ids_to_zero = [
-                    *(new_block_ids_to_zero or ()),
-                    *sorted(self._failed_read_block_ids_to_zero),
-                ]
+                by_group = {gid: list(ids) for gid, ids in zero_groups or ()}
+                for gid, bid in sorted(self._failed_read_block_ids_to_zero):
+                    by_group.setdefault(gid, []).append(bid)
+                zero_groups = list(by_group.items())
                 self._failed_read_block_ids_to_zero.clear()
-            if new_block_ids_to_zero:
-                # A READ writes every byte of its destination pages, so zeroing
-                # them first adds nothing and races the host-posted reads.
-                # Hybrid READ metadata puts the aligned attention groups first.
-                read_dst_block_ids = {
-                    b
-                    for _, block_ids in self._reqs_need_recv.values()
-                    for group in block_ids[: len(self._attn_group_ids)]
-                    for b in group
+            if zero_groups and self._reqs_need_recv:
+                # Device zero and copy operations act on the physical pool.
+                # Worker recovery records the READ destination's global group.
+                pool_id = self.kv_cache_config.pool_id_for_group
+                transfer_ids = self.kv_cache_config.transfer_group_ids
+                attn_group_ids = tuple(transfer_ids[i] for i in self._attn_group_ids)
+                read_dsts = {
+                    (gid, bid)
+                    for _, groups in self._reqs_need_recv.values()
+                    for gid, ids in zip(attn_group_ids, groups)
+                    for bid in ids
                 }
-                meta.unzeroed_read_block_ids = read_dst_block_ids.intersection(
-                    new_block_ids_to_zero
-                )
-                new_block_ids_to_zero = [
-                    b for b in new_block_ids_to_zero if b not in read_dst_block_ids
+                zero_pages = {
+                    (pool_id(gid), bid) for gid, ids in zero_groups for bid in ids
+                }
+                read_pages = {(pool_id(gid), bid) for gid, bid in read_dsts}
+                meta.unzeroed_read_block_ids = {
+                    (gid, bid)
+                    for gid, bid in read_dsts
+                    if (pool_id(gid), bid) in zero_pages
+                }
+                zero_groups = [
+                    (gid, [bid for bid in ids if (pool_id(gid), bid) not in read_pages])
+                    for gid, ids in zero_groups
                 ]
-            scheduler_output.new_block_ids_to_zero = new_block_ids_to_zero
+            scheduler_output.new_block_ids_to_zero = zero_groups
         meta.order_reads_after_compute_stream = (
             self._compute_stream_writes_read_destinations(scheduler_output)
         )
@@ -2084,6 +2103,9 @@ class MoRIIOConnectorWorker:
         attn_transfer_group_ids, mamba_transfer_group_ids = _split_kv_cache_group_kinds(
             kv_cache_config
         )
+        self._read_attn_group_ids = tuple(
+            kv_cache_config.transfer_group_ids[i] for i in attn_transfer_group_ids
+        )
         self._num_attn_transfer_groups = len(attn_transfer_group_ids)
         self._num_mamba_transfer_groups = len(mamba_transfer_group_ids)
         # Hybrid READ payload order: attention groups, then Mamba groups.
@@ -2267,11 +2289,11 @@ class MoRIIOConnectorWorker:
         self._recving_transfers_start: dict[str, float] = {}
         # Destination attention blocks per in-flight recv. Failed non-HMA reads
         # report these to the scheduler's single-group recovery path.
-        self._recving_local_blocks: dict[ReqId, list[int]] = {}
+        self._recving_local_blocks: dict[ReqId, list[tuple[int, int]]] = {}
         # Drained by get_block_ids_with_load_errors.
         self._invalid_block_ids: set[int] = set()
-        self._unzeroed_read_block_ids: set[int] = set()
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        self._unzeroed_read_block_ids: set[tuple[int, int]] = set()
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
 
@@ -3438,7 +3460,7 @@ class MoRIIOConnectorWorker:
         if self._has_mamba:
             return
         dst_block_ids = self._recving_local_blocks.get(req_id, ())
-        self._invalid_block_ids.update(dst_block_ids)
+        self._invalid_block_ids.update(bid for _, bid in dst_block_ids)
         self._failed_read_block_ids_to_zero.update(
             self._unzeroed_read_block_ids.intersection(dst_block_ids)
         )
@@ -4736,14 +4758,13 @@ class MoRIIOConnectorWorker:
                 self._recving_transfers[request_id][layer_name] = statuses
                 self._recving_transfers_start.setdefault(request_id, time.monotonic())
                 # Destination blocks, kept for _record_failed_recv.
-                if self._has_mamba:
-                    failed_recv_blocks = local_attn
-                else:
-                    failed_recv_blocks = [
-                        block_id for group in local_block_ids for block_id in group
-                    ]
                 self._recving_local_blocks.setdefault(
-                    request_id, list(failed_recv_blocks)
+                    request_id,
+                    [
+                        (gid, bid)
+                        for gid, ids in zip(self._read_attn_group_ids, local_block_ids)
+                        for bid in ids
+                    ],
                 )
                 self._reads_issued_this_step.extend(statuses)
                 self._recving_transfers_callback_addr[request_id] = (

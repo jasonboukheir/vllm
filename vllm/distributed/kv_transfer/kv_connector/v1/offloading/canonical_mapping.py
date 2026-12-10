@@ -427,10 +427,9 @@ def derive_canonical_mappings(
         )
 
     my_rank = parallel_config.rank
-    num_blocks = kv_cache_config.num_blocks
-
     mappings: dict[str, CanonicalPageMapping] = {}
-    for kv_cache_group in kv_cache_config.kv_cache_groups:
+    for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
+        num_blocks = kv_cache_config.num_blocks_for_group(group_id)
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):

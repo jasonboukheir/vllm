@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    KVCachePoolSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -635,6 +636,50 @@ def test_register_kv_caches(backend):
             assert actual.page_size_bytes == expected.page_size_bytes
             # Every layer gets a canonical mapping, certified or opaque
             assert actual.mapping is not None
+
+
+@pytest.mark.parametrize("padding", [0, 8])
+def test_register_independent_kv_pools_preserves_each_tensor_capacity(padding):
+    """A small recurrent pool must not truncate the larger attention pool."""
+    attention = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    recurrent = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((32,),),
+        dtypes=(torch.float32,),
+    )
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attention"], attention),
+            make_kv_cache_group(["recurrent"], recurrent),
+        ],
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=11, group_ids=[0]),
+            KVCachePoolSpec(num_blocks=3, group_ids=[1]),
+        ],
+    )
+    tensors = {
+        "attention": torch.zeros(
+            (11, attention.page_size_bytes + padding), dtype=torch.uint8
+        )[:, : attention.page_size_bytes],
+        "recurrent": torch.zeros((3, recurrent.page_size_bytes), dtype=torch.uint8),
+    }
+    worker, spec = _make_worker(config)
+    worker.register_kv_caches(tensors)
+    canonical = spec.get_worker.call_args.args[0]
+    for group_id, original in enumerate(tensors.values()):
+        [ref] = canonical.group_data_refs[group_id]
+        view = canonical.tensors[ref.tensor_idx].tensor
+        assert view.shape == original.shape
+        assert view.data_ptr() == original.data_ptr()
+        view[-1].fill_(group_id + 1)
+        assert torch.all(original[-1] == group_id + 1)
 
 
 def test_register_packed_kv_caches_skips_scratch_group():

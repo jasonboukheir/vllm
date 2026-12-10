@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, MultiBlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -107,13 +107,23 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
-        self.block_pool = BlockPool(
-            num_gpu_blocks=kv_cache_config.num_blocks,
-            enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
-            enable_kv_cache_events=enable_kv_cache_events,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        assert kv_cache_config.kv_cache_pools is not None
+        self.block_pools = tuple(
+            BlockPool(
+                num_gpu_blocks=kv_cache_config.num_blocks_for_pool(pool_id),
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                pool_id=pool_id,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            )
+            for pool_id, pool in enumerate(kv_cache_config.kv_cache_pools)
+        )
+        self.block_pool = (
+            self.block_pools[0]
+            if len(self.block_pools) == 1
+            else MultiBlockPool(self.block_pools)
         )
 
         self.single_type_managers = tuple(
@@ -121,7 +131,7 @@ class KVCacheCoordinator(ABC):
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.block_pools[kv_cache_config.pool_id_for_group(i)],
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -185,14 +195,41 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
+        return sum(
+            self.get_num_blocks_to_allocate_by_pool(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+                prefill_end,
+            )
+        )
+
+    def get_num_blocks_to_allocate_by_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> tuple[int, ...]:
+        """Return allocation requirements in physical-pool namespaces."""
+        num_blocks_to_allocate = [0] * len(self.block_pools)
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                required = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -207,9 +244,10 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
-                        num_blocks_to_allocate += reservation
+                        pool_id = self.kv_cache_config.pool_id_for_group(i)
+                        num_blocks_to_allocate[pool_id] += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                required = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -219,7 +257,9 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-        return num_blocks_to_allocate
+            pool_id = self.kv_cache_config.pool_id_for_group(i)
+            num_blocks_to_allocate[pool_id] += required
+        return tuple(num_blocks_to_allocate)
 
     def allocate_new_computed_blocks(
         self,
@@ -325,7 +365,7 @@ class KVCacheCoordinator(ABC):
         """
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.block_pools[0].num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
@@ -546,7 +586,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
+            block_pool=self.block_pools[0],
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             alignment_tokens=self.block_size,
@@ -657,6 +697,13 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # the per-group hit tuple stays empty.
         groups = self.kv_cache_config.kv_cache_groups
         self.attention_groups = prefix_lookup_groups(groups)
+        if self.kv_cache_config.has_independent_kv_cache_pools:
+            # A joint lookup queries one physical hash table.
+            self.attention_groups = [
+                lookup._replace(group_ids=[group_id])
+                for lookup in self.attention_groups
+                for group_id in lookup.group_ids
+            ]
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."

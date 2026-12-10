@@ -15,8 +15,10 @@ from vllm import LLM
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.attention.backends.kvarn_attn import KVarNAttentionImpl
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker import gpu_worker, startup_plan
-from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
+from vllm.v1.worker.gpu_worker import Worker, maybe_rocm_profiling_fallback
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
@@ -123,6 +125,7 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
     loading_threads = []
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(weight_transfer_config=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
         model_runner=SimpleNamespace(
             load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
             intermediate_tensors=None,
@@ -351,6 +354,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         randomize_dummy_inputs=False,
         cache_config=SimpleNamespace(
             kv_cache_memory_bytes=None,
+            cache_dtype="auto",
             gpu_memory_utilization=0.9,
             resolved_gpu_memory_utilization=0.9,
             enable_extensible_kv_cache=extensible,
@@ -482,6 +486,38 @@ def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     maybe_apply_startup_plan(worker)
 
     assert worker.cache_config.kv_cache_memory_bytes is None
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "expect_reset"),
+    [("kvarn_k4v4_g128_compact", True), ("auto", False)],
+)
+def test_kvarn_state_is_reset_immediately_before_model_load(cache_dtype, expect_reset):
+    events = []
+    model_runner = SimpleNamespace(
+        load_model=lambda **kwargs: events.append(("load", kwargs)),
+    )
+    worker = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        _external_weight_charges=SimpleNamespace(track=nullcontext, fallback_bytes=0),
+        vllm_config=SimpleNamespace(weight_transfer_config=None),
+        model_runner=model_runner,
+        _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
+        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+    )
+
+    with patch.object(
+        KVarNAttentionImpl,
+        "reset_process_state",
+        side_effect=lambda: events.append(("reset", {})),
+    ):
+        Worker.load_model(worker, load_dummy_weights=True)
+
+    expected: list[tuple[str, dict[str, bool]]] = []
+    if expect_reset:
+        expected.append(("reset", {}))
+    expected.append(("load", {"load_dummy_weights": True}))
+    assert events == expected
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).
@@ -720,6 +756,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         raise AssertionError("connector created at init")
 
     monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_initialized", fail)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(gpu_worker, "granule_size", lambda device: 2 << 20)
     log: list[str] = []
     runner = SimpleNamespace(
@@ -838,7 +875,9 @@ def test_extensible_extend_asks_connector_for_its_memory_pool(
             kv_transfer_config=SimpleNamespace(registers_kv_cache_memory=lambda: True)
         ),
     )
-    kv_cache_config = SimpleNamespace(num_blocks=16, kv_cache_tensors=[])
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[]
+    )
 
     if connector_pool is None:
         with pytest.raises(Committed):
@@ -962,7 +1001,7 @@ def _weight_update_worker(
     )
     monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
     monkeypatch.setattr(
-        torch.accelerator, "get_memory_info", lambda *args: (free_bytes, 100 * GiB)
+        extensible_kv_cache, "device_memory_info", lambda *args: (free_bytes, 100 * GiB)
     )
     monkeypatch.setattr(
         extensible_kv_cache.current_platform,
@@ -974,7 +1013,7 @@ def _weight_update_worker(
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
 
     kv_cache = SimpleNamespace(
-        buffer=SimpleNamespace(physical_bytes=50 * GiB),
+        physical_bytes=50 * GiB,
         release_physical=lambda: log.append("release"),
         recommit=lambda: log.append("recommit"),
         torch_memory_limit=None,
@@ -1086,7 +1125,7 @@ def test_weight_reload_leaves_a_released_kv_cache_released(
     worker = _weight_update_worker(
         monkeypatch, free_bytes=0, layer_bytes=GiB, reclaimable=True, log=log
     )
-    worker.model_runner.extensible_kv_cache.buffer.physical_bytes = 0
+    worker.model_runner.extensible_kv_cache.physical_bytes = 0
     with patch.object(gpu_worker, "set_current_vllm_config", nullcontext):
         worker.reload_weights()
     assert log == ["reload"]

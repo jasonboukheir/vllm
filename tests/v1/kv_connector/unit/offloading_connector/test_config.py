@@ -12,9 +12,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
+    sliding_window_layer,
 )
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    _group_sink_layout,
     build_offloading_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
@@ -37,13 +39,43 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayerConfig,
+    KVCachePoolSpec,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+
+def test_mixed_draft_offload_charges_sinks_only_to_compact_target():
+    target = make_kv_cache_group(
+        ["target.0", "target.1"],
+        AttentionSpec(
+            block_size=128,
+            num_kv_heads=4,
+            head_size=256,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.KVARN_K4V2_G128_COMPACT,
+        ),
+    )
+    draft = make_kv_cache_group(
+        ["draft.0"],
+        sliding_window_layer(
+            block_size=128,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+        ),
+    )
+    assert _group_sink_layout(target, "kvarn_k4v2_g128_compact") == (
+        ("target.0", "target.1"),
+        2 + 2 * (2 + 128 * 4 * 256 * 4),
+    )
+    assert _group_sink_layout(draft, "kvarn_k4v2_g128_compact") == ((), 0)
 
 
 def _make_vllm_config(
@@ -289,6 +321,33 @@ def _make_mamba_hybrid_kv_cache_config() -> KVCacheConfig:
             _mamba_group(["mamba_layer"]),
         ],
     )
+
+
+def test_independent_pool_sizes_account_for_each_group_page():
+    """Host allocation charges pages, without averaging unequal GPU pools."""
+    groups = _make_mamba_hybrid_kv_cache_config().kv_cache_groups
+    capacities = (11, 3)
+    config = KVCacheConfig(
+        num_blocks=min(capacities),
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=capacity * group.page_size_bytes,
+                layers=group.layer_names,
+                layer_stride=capacity * group.page_size_bytes,
+                block_stride=group.page_size_bytes,
+            )
+            for group, capacity in zip(groups, capacities)
+        ],
+        kv_cache_groups=groups,
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=capacity, group_ids=[group_id])
+            for group_id, capacity in enumerate(capacities)
+        ],
+    )
+    offloading = build_offloading_config(_make_vllm_config(), config)
+    pages = [group.page_size_bytes for group in groups]
+    assert [group.page_size_bytes for group in offloading.groups] == pages
+    assert offloading.worker_kv_bytes_per_block == sum(pages)
 
 
 def _parallelism_agnostic(

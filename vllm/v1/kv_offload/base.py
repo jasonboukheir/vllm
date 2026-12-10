@@ -707,6 +707,8 @@ class DevicePointers:
     group_block_counts: tuple[int, ...]  # device blocks per group
     group_data_ref_counts: tuple[int, ...]  # data_refs per group
     block_indices: tuple[int, ...]  # logical block offset per group
+    # Canonical group-major physical IDs for workers transferring cache sidecars.
+    physical_block_ids: np.ndarray | None = None
 
 
 class DevicePointerGroupInfo(NamedTuple):

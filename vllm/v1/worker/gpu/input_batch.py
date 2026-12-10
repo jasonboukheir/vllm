@@ -10,6 +10,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -128,8 +129,10 @@ class InputBatch:
     prefill_runs_as_decode_np: np.ndarray | None = None
 
     # [num_reqs] admitted draft counts in flight to the host. Set only under
-    # adaptive verification with batch-sharded sampling, when the budget binds.
+    # adaptive verification when KVarN or batch-sharded sampling needs exact counts.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
+
+    kvarn_host: KVarNHostBatch | None = None
 
     @classmethod
     def make_dummy(
@@ -232,7 +235,7 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks: int,
+    num_kv_blocks: int | Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
@@ -261,7 +264,12 @@ def set_dummy_context(
     input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
 
     seq_len = context_len + query_len
-    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
+    for group_id, (block_table, block_size) in enumerate(
+        zip(input_block_tables, block_tables.block_sizes)
+    ):
+        group_capacity = (
+            num_kv_blocks if isinstance(num_kv_blocks, int) else num_kv_blocks[group_id]
+        )
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
         # Spans are disjoint until the pool runs out, then they wrap and share
         # blocks: profiling only needs the reads to be realistic, not distinct.
@@ -271,9 +279,17 @@ def set_dummy_context(
                 dtype=block_table.dtype,
                 device=block_table.device,
             )
-            % num_kv_blocks
+            % group_capacity
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+        host = input_batch.kvarn_host
+        if host is not None and group_id in host.block_tables:
+            host.block_tables[group_id][:num_reqs, :num_blocks] = (
+                np.arange(num_reqs * num_blocks, dtype=np.int32).reshape(
+                    num_reqs, num_blocks
+                )
+                % group_capacity
+            )
 
 
 @triton.jit

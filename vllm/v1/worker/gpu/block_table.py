@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
 
+import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -48,6 +49,7 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        cpu_mirror_groups: set[int] | None = None,
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -101,6 +103,10 @@ class BlockTables:
         self.input_block_tables: list[torch.Tensor] = [
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
+        self.host_tables = {
+            i: np.zeros((max_num_reqs, max_num_blocks_per_group[i]), dtype=np.int32)
+            for i in (cpu_mirror_groups or ())
+        }
         self._num_dirty_rows = 0
 
         self.slot_mappings = make_slot_mappings(
@@ -153,8 +159,35 @@ class BlockTables:
                     f"Block table write for request {req_index}, group {i} exceeds "
                     f"row capacity ({end} > {row_capacity})"
                 )
+            if i in self.host_tables:
+                self.host_tables[i][req_index, start:end] = block_ids
+                if overwrite:
+                    old_end = self.num_blocks.np[i, req_index]
+                    self.host_tables[i][req_index, end:old_end] = 0
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
+
+    def gather_host_tables(
+        self, idx_mapping: np.ndarray, num_reqs_padded: int, starts: np.ndarray
+    ) -> dict[int, np.ndarray]:
+        """Snapshot only allocated KVarN columns in the packed forward order."""
+        valid = idx_mapping >= 0
+        slots = idx_mapping[valid]
+        rows = np.flatnonzero(valid)
+        gathered = {}
+        for i, table in self.host_tables.items():
+            width = int(self.num_blocks.np[i, slots].max(initial=0))
+            out = np.zeros((num_reqs_padded, width), dtype=np.int32)
+            out[rows] = table[slots, :width]
+            reach = self._sliding_window_reach[i]
+            if reach:
+                # Match _gather_block_tables_kernel using the first exact
+                # position, including speculative rejection from the prior step.
+                dropped = (starts[valid] - reach).clip(min=0) // self.block_sizes[i]
+                for row, count in zip(rows, dropped):
+                    out[row, :count] = 0
+            gathered[i] = out
+        return gathered
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:

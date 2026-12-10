@@ -72,6 +72,19 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
+def _group_sink_layout(
+    group: "KVCacheGroup", cache_dtype: str
+) -> tuple[tuple[str, ...], int]:
+    if not isinstance(cache_dtype, str) or not cache_dtype.startswith("kvarn_"):
+        return (), 0
+    sizes = {
+        name: 2 + spec.block_size * spec.num_kv_heads * spec.head_size * 4
+        for name, spec in group.kv_cache_specs.items()
+        if isinstance(spec, AttentionSpec) and spec.kv_quant_mode.is_kvarn
+    }
+    return tuple(sizes), 2 + sum(sizes.values()) if sizes else 0
+
+
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
@@ -143,24 +156,33 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
-    groups = tuple(
-        OffloadingGroupConfig(
-            group_id=group_id,
-            tokens_per_block=tokens_per_block,
-            layer_names=tuple(group.layer_names),
-            sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
-                group, tokens_per_block * blocks_per_chunk
-            ),
+    group_configs = []
+    for (group_id, group), tokens_per_block in zip(
+        selected_groups, group_tokens_per_block
+    ):
+        sink_names, sink_bytes = _group_sink_layout(
+            group, vllm_config.cache_config.cache_dtype
         )
-        for (group_id, group), tokens_per_block in zip(
-            selected_groups, group_tokens_per_block
+        group_configs.append(
+            OffloadingGroupConfig(
+                group_id=group_id,
+                tokens_per_block=tokens_per_block,
+                layer_names=tuple(group.layer_names),
+                page_size_bytes=group.page_size_bytes,
+                sink_size_bytes=sink_bytes,
+                sink_layer_names=sink_names,
+                sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
+                    group, tokens_per_block * blocks_per_chunk
+                ),
+            )
         )
-    )
+    groups = tuple(group_configs)
 
     worker_kv_bytes_per_block = 0
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
     if (
-        kv_cache_config.hisparse_host_num_blocks is None
+        not kv_cache_config.has_independent_kv_cache_pools
+        and kv_cache_config.hisparse_host_num_blocks is None
         and kv_cache_config.num_blocks > 0
         and kv_cache_config.kv_cache_tensors
     ):

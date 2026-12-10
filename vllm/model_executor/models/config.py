@@ -601,6 +601,18 @@ class Gemma4Config(VerifyAndUpdateConfig):
 
         max_head_dim = max(head_dims.values())
 
+        # KVarN runs all layers itself (its own backend, per-layer head_size up
+        # to 512), so it must not be overridden by the Gemma4 mixed-backend
+        # workaround below. MLA dtypes route elsewhere and are unaffected.
+        _cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
+        _is_kvarn = (
+            isinstance(_cache_dtype, str)
+            and _cache_dtype.startswith("kvarn_")
+            and not _cache_dtype.startswith("kvarn_mla")
+        )
+        if _is_kvarn:
+            return
+
         if (
             not envs.VLLM_BATCH_INVARIANT
             and is_fa_version_supported(4)

@@ -3202,6 +3202,23 @@ def swap_blocks_batch(
         )
 
 
+def swap_blocks_batch_immutable_src(
+    src_ptrs: torch.Tensor,
+    dst_ptrs: torch.Tensor,
+    sizes: torch.Tensor,
+    is_src_access_order_any: bool = False,
+) -> None:
+    """XPU H2D from pages kept immutable until the transfer completes."""
+    packet = getattr(torch.ops._C_cache_ops, "swap_blocks_batch", None)
+    immutable_copy = getattr(packet, "immutable_src", None)
+    if immutable_copy is None:
+        swap_blocks_batch(
+            src_ptrs, dst_ptrs, sizes, is_src_access_order_any=is_src_access_order_any
+        )
+    else:
+        immutable_copy(src_ptrs, dst_ptrs, sizes)
+
+
 def convert_fp8(
     output: torch.Tensor, input: torch.Tensor, scale: float = 1.0, kv_dtype: str = "fp8"
 ) -> None:

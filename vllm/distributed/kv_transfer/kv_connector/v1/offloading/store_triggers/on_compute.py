@@ -235,10 +235,13 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                         num_group_blocks += 1
                         if block_id == 0:
                             continue
+                        physical_id = sink.physical_block_id(
+                            group_config.group_idx, block_id
+                        )
                         if is_sliding_window:
-                            fenced_block_ids.append(block_id)
+                            fenced_block_ids.append(physical_id)
                         else:
-                            deferred_fence_block_ids.append(block_id)
+                            deferred_fence_block_ids.append(physical_id)
 
                 group_sizes.append(num_group_blocks)
                 block_indices.append(start_gpu_block_idx or 0)

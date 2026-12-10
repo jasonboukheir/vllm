@@ -104,6 +104,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheGroupRole,
+    KVCachePoolSpec,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -345,6 +346,7 @@ def _make_partial_tail_scheduler(
     manager: OffloadingManager | None = None,
     change_config: Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig]
     | None = None,
+    independent_pools: bool = False,
 ) -> OffloadingConnectorScheduler:
     vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
     vllm_config.cache_config.prefix_match_unit = None if recurrent_only else 4
@@ -358,6 +360,17 @@ def _make_partial_tail_scheduler(
     kv_cache_config.cache_hit_alignment_tokens = 4
     if recurrent_only:
         kv_cache_config.kv_cache_groups = kv_cache_config.kv_cache_groups[1:]
+    if independent_pools:
+        kv_cache_config = KVCacheConfig(
+            num_blocks=100,
+            kv_cache_tensors=[],
+            kv_cache_groups=kv_cache_config.kv_cache_groups,
+            cache_hit_alignment_tokens=kv_cache_config.cache_hit_alignment_tokens,
+            kv_cache_pools=[
+                KVCachePoolSpec(num_blocks=128, group_ids=[0]),
+                KVCachePoolSpec(num_blocks=100, group_ids=[1]),
+            ],
+        )
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     if manager is not None:
         spec.manager = manager
@@ -926,6 +939,7 @@ def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: boo
                 ),
             )
         )
+        kv_cache_config = replace(kv_cache_config, kv_cache_pools=None)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
@@ -1230,6 +1244,35 @@ def test_normal_store_excludes_prefix_caching_mamba_sources():
     assert isinstance(src_spec, GPULoadStoreSpec)
     assert src_spec.block_ids.tolist() == [11]
     assert src_spec.group_sizes == [1, 0]
+
+
+@pytest.mark.parametrize("cow_reuse", [False, True])
+def test_independent_pool_reuse_flushes_only_its_own_pending_store(cow_reuse):
+    """Attention ID 99 cannot flush the unrelated recurrent pool's ID 99."""
+    scheduler = _make_partial_tail_scheduler(independent_pools=True)
+    _make_partial_tail_request(scheduler)
+    scheduler.manager.prepare_store.side_effect = lambda keys, ctx, trigger: (
+        generate_store_output(keys)
+    )
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
+    [job_id] = scheduler.build_connector_meta(output).store_jobs
+
+    for group_id in (0, 1):
+        output = SchedulerOutput.make_empty()
+        if cow_reuse:
+            output.kv_cache_block_copies = [KVCacheBlockCopy(98, 99, group_id=group_id)]
+        else:
+            output.scheduled_cached_reqs.req_ids = ["req"]
+            output.scheduled_cached_reqs.new_block_ids = [
+                ([99], []) if group_id == 0 else ([], [99])
+            ]
+        meta = scheduler.build_connector_meta(output)
+        assert meta.jobs_to_flush == ({job_id} if group_id == 1 else set())
 
 
 def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
@@ -1565,6 +1608,7 @@ def test_unconfirmed_attention_does_not_register_junction():
     kv_config = _make_mamba_hybrid_kv_cache_config()
     full = kv_config.kv_cache_groups[0].kv_cache_specs["full_layer"]
     kv_config.kv_cache_groups.insert(1, make_kv_cache_group(["other_full"], full))
+    kv_config = replace(kv_config, kv_cache_pools=None)
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
     request = create_request(num_tokens=49, block_size=16)

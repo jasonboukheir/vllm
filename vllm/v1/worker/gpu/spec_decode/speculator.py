@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
@@ -83,6 +84,7 @@ class BaseSpeculator(ABC):
     """
 
     num_query_per_req: int = 1
+    has_kvarn_draft: bool = False
     supports_mm_inputs: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
@@ -220,8 +222,11 @@ class DraftModelSpeculator(BaseSpeculator):
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        if vllm_config.parallel_config.use_ubatching:
-            # A microbatched target forward builds only per-microbatch metadata.
+        if vllm_config.parallel_config.use_ubatching or (
+            vllm_config.cache_config.cache_dtype.startswith("kvarn_")
+        ):
+            # A microbatched target has only slice metadata. KVarN target and
+            # draft builders own distinct mutable tail pools.
             self.can_reuse_target_attn_metadata = False
 
         self.eplb_state: EplbState | None = None
@@ -438,6 +443,11 @@ class DraftModelSpeculator(BaseSpeculator):
         # builders and buffers.
         self.target_input_buffers = target_input_buffers
         self.target_attn_groups = target_attn_groups
+        self.has_kvarn_draft = any(
+            group.backend.get_name() == "KVARN"
+            for groups in self.attn_groups
+            for group in groups
+        )
         self._configure_decode_metadata_update()
 
     def _build_drafter_attn_metadata(
@@ -502,6 +512,7 @@ class DraftModelSpeculator(BaseSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
         slot_mappings: torch.Tensor | None = None,
+        kvarn_host: KVarNHostBatch | None = None,
     ) -> dict[str, Any] | None:
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # A FULL graph replays a captured shape whose padded requests each hold
@@ -514,6 +525,8 @@ class DraftModelSpeculator(BaseSpeculator):
             if batch_desc.cg_mode == CUDAGraphMode.FULL
             else int(query_start_loc_np[-1])
         )
+        if kvarn_host is not None:
+            kvarn_host = kvarn_host.padded(num_reqs_padded)
         query_start_loc_cpu = torch.empty(num_reqs_padded + 1, dtype=torch.int32)
         query_start_loc_cpu[: num_reqs + 1] = torch.from_numpy(
             query_start_loc_np[: num_reqs + 1]
@@ -566,6 +579,7 @@ class DraftModelSpeculator(BaseSpeculator):
             kv_cache_config=self.kv_cache_config,
             causal=causal,
             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+            kvarn_host=kvarn_host,
             positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
         )
@@ -773,6 +787,7 @@ class DraftModelSpeculator(BaseSpeculator):
         step: int,
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
+        kvarn_host: KVarNHostBatch | None = None,
     ) -> dict[str, Any] | None:
         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
         return self._build_attn_metadata(
@@ -781,6 +796,7 @@ class DraftModelSpeculator(BaseSpeculator):
             query_start_loc_np=query_start_loc_np,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             step=step,
+            kvarn_host=kvarn_host,
             causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
         )

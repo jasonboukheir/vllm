@@ -8,10 +8,13 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
+from tests.v1.core.utils import new_kv_cache_group
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheLayout,
+    KVCachePoolSpec,
 )
 from vllm.v1.worker import utils as worker_utils
 from vllm.v1.worker.utils import (
@@ -281,6 +284,202 @@ def test_large_dsv4_launch_geometry(monkeypatch):
     old_max_chunks = max(page_sizes) // 4
     assert math.prod((n_blocks, n_segs, old_max_chunks)) > 2**31 - 1
     assert captured_grids == [(n_blocks, n_segs, max_chunks)]
+
+
+def test_independent_pools_use_group_local_block_counts(monkeypatch):
+    device = torch.device("cpu")
+    spec = AttentionSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.int32,
+    )
+    pool_blocks = [5, 3]
+    storages = {
+        "attention.0": torch.ones((pool_blocks[0] * 2, 4), dtype=torch.int32),
+        "attention.1": torch.ones((pool_blocks[1] * 2, 4), dtype=torch.int32),
+    }
+    groups = [
+        AttentionGroup(None, [layer_name], spec, group_id)
+        for group_id, layer_name in enumerate(storages)
+    ]
+
+    zeroer = KVBlockZeroer(
+        device,
+        attn_groups_iter=groups,
+        kernel_block_sizes=[1, 1],
+        static_forward_context={
+            name: SimpleNamespace(kv_cache=storage)
+            for name, storage in storages.items()
+        },
+        num_blocks=pool_blocks,
+        group_pool_ids=[0, 1],
+    )
+
+    assert zeroer._meta is not None
+    _, block_strides, page_sizes, _, _, num_segments = zeroer._meta
+    assert block_strides.tolist() == [8, 8, 8, 8]
+    assert page_sizes.tolist() == [4, 4, 4, 4]
+    assert num_segments == 4
+    assert set(zeroer._meta_by_pool) == {0, 1}
+    assert all(meta[-1] == 2 for meta in zeroer._meta_by_pool.values())
+
+    launches = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((grid, args[0].tolist()))
+
+    monkeypatch.setattr(worker_utils, "_zero_kv_blocks_kernel", FakeKernel())
+    monkeypatch.setattr(
+        worker_utils,
+        "async_tensor_h2d",
+        lambda values, **kwargs: torch.tensor(values, dtype=torch.int64),
+    )
+    zeroer.zero_block_ids_by_group([(0, [1])])
+
+    first = storages["attention.0"]
+    first_start = first.data_ptr()
+    first_end = first_start + first.numel() * first.element_size()
+    assert len(launches) == 1
+    assert launches[0][0] == (1, 2, 1)
+    assert all(first_start <= address < first_end for address in launches[0][1])
+
+
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("draft_already_in_target_groups", [False, True])
+def test_runner_zeroing_includes_draft_allocations(
+    monkeypatch, independent, draft_already_in_target_groups
+):
+    """Backend ownership must not omit or double-count a physical draft cache."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.int32)
+    blocks = [5, 3] if independent else [3, 3]
+    storages = {
+        name: torch.ones((count, 4), dtype=torch.int32)
+        for name, count in zip(("target", "draft"), blocks)
+    }
+    groups = [AttentionGroup(None, [name], spec, i) for i, name in enumerate(storages)]
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        kv_cache_config=KVCacheConfig(
+            num_blocks=min(blocks),
+            kv_cache_tensors=[],
+            kv_cache_groups=[new_kv_cache_group([name], spec) for name in storages],
+            kv_cache_pools=(
+                [KVCachePoolSpec(count, [i]) for i, count in enumerate(blocks)]
+                if independent
+                else None
+            ),
+        ),
+        attn_groups=[groups if draft_already_in_target_groups else groups[:1]],
+        speculator=SimpleNamespace(attn_groups=[groups[1:]]),
+        kernel_block_sizes=[2, 2],
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                name: SimpleNamespace(kv_cache=storage)
+                for name, storage in storages.items()
+            }
+        ),
+    )
+
+    class CPUKernel:
+        def __getitem__(self, grid):
+            def zero(addrs, strides, sizes, ids, **kwargs):
+                for addr, stride, size in zip(addrs.tolist(), strides, sizes):
+                    storage = next(s for s in storages.values() if s.data_ptr() == addr)
+                    for block in ids:
+                        start = int(block * stride)
+                        storage.view(-1)[start : start + int(size)] = 0
+
+            return zero
+
+    monkeypatch.setattr(worker_utils, "_zero_kv_blocks_kernel", CPUKernel())
+    monkeypatch.setattr(
+        worker_utils,
+        "async_tensor_h2d",
+        lambda values, **kwargs: torch.tensor(values, dtype=torch.int64),
+    )
+    GPUModelRunner._init_kv_zero_meta(runner)
+    zeroer = runner.kv_block_zeroer
+    assert zeroer._meta[-1] == 2
+    zeroer.zero_block_ids_by_group([(1, [2])])
+    for name, storage in storages.items():
+        expected = torch.ones_like(storage)
+        expected[0] = 0
+        if name == "draft" or not independent:
+            expected[2] = 0
+        assert torch.equal(storage, expected)
+
+
+def test_runner_only_group_does_not_require_a_scheduler_pool():
+    device = torch.device("cpu")
+    spec = AttentionSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.int32,
+    )
+    storage = torch.ones((6, 4), dtype=torch.int32)
+    zeroer = KVBlockZeroer(
+        device,
+        attn_groups_iter=[
+            AttentionGroup(None, ["decoder"], spec, 0),
+            AttentionGroup(None, ["encoder"], spec, 1),
+        ],
+        kernel_block_sizes=[1, 1],
+        static_forward_context={
+            "decoder": SimpleNamespace(kv_cache=storage),
+            "encoder": SimpleNamespace(kv_cache=torch.ones_like(storage)),
+        },
+        num_blocks=[3],
+        group_pool_ids=[0],
+        runner_only_attn_layers={"encoder"},
+    )
+
+    assert zeroer._meta is not None
+    assert zeroer._meta[-1] == 2
+
+
+def test_cpu_zeroing_isolated_by_independent_pool():
+    from vllm.v1.worker.cpu.utils import CPUKVBlockZeroer
+
+    spec = AttentionSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.float32,
+    )
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attention.0"], spec),
+            new_kv_cache_group(["attention.1"], spec),
+        ],
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=3, group_ids=[0]),
+            KVCachePoolSpec(num_blocks=3, group_ids=[1]),
+        ],
+    )
+    storages = {
+        name: torch.ones((3, 2, 2), dtype=torch.float32)
+        for name in ("attention.0", "attention.1")
+    }
+    zeroer = CPUKVBlockZeroer(
+        torch.device("cpu"),
+        [AttentionGroup(None, [name], spec, i) for i, name in enumerate(storages)],
+        [2, 2],
+        {name: SimpleNamespace(kv_cache=storage) for name, storage in storages.items()},
+        [pool.num_blocks for pool in config.kv_cache_pools],
+        group_pool_ids=[config.pool_id_for_group(i) for i in range(2)],
+    )
+    zeroer.zero_block_ids_by_group([(0, [1])])
+
+    assert torch.count_nonzero(storages["attention.0"][1]) == 0
+    assert torch.all(storages["attention.0"][[0, 2]] == 1)
+    assert torch.all(storages["attention.1"] == 1)
 
 
 @pytest.mark.skipif(

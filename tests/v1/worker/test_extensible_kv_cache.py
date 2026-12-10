@@ -15,14 +15,19 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheGroup,
+    KVCachePoolSpec,
     KVCacheTensor,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import extensible_kv_cache
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
+    PooledExtensibleKVCache,
+    create_extensible_kv_cache,
     measure_kv_cache_bytes,
     pad_kv_cache_segments,
 )
@@ -452,19 +457,22 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
-def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
+@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch, device_type):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
     )
     monkeypatch.setattr(
-        torch.cuda,
+        torch.get_device_module(device_type),
         "set_per_process_memory_fraction",
         lambda fraction, device: fractions.append(fraction),
     )
     kv_cache = object.__new__(ExtensibleKVCache)
-    kv_cache.buffer = SimpleNamespace(device=torch.device("cpu"), free=lambda: None)
+    kv_cache.buffer = SimpleNamespace(
+        device=torch.device(device_type), free=lambda: None
+    )
     kv_cache.num_committed_blocks = 2
     kv_cache.set_torch_memory_limit(25 << 30)
     kv_cache.free()
@@ -1061,3 +1069,77 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+def test_extensible_independent_pools(device_type, vmm):
+    accelerator = torch.get_device_module(device_type)
+    if not accelerator.is_available():
+        pytest.skip(f"requires {device_type}")
+    device = torch.device(device_type, 0)
+    layout = KVCacheLayout.LBHNC
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    recurrent = MambaSpec(block_size=16, shapes=((64,),), dtypes=(torch.float32,))
+    groups = [
+        new_kv_cache_group(["target"], attention),
+        new_kv_cache_group(["state"], recurrent),
+        new_kv_cache_group(["draft"], attention),
+    ]
+    pools = [
+        KVCachePoolSpec(1025, [0], 2),
+        KVCachePoolSpec(9, [1], 0),
+        KVCachePoolSpec(513, [2], 1),
+    ]
+    tensors = []
+    for index, (pool, group) in enumerate(zip(pools, groups)):
+        page = group.page_size_bytes
+        size = pool.num_blocks * page
+        tensors.append(
+            KVCacheTensor(size, group.layer_names, size, page, pool_id=index)
+        )
+    config = KVCacheConfig(9, tensors, groups, kv_cache_pools=pools)
+    from vllm.utils.extensible_tensor import granule_size
+
+    config = pad_kv_cache_segments(config, layout, granule_size(0))
+    cache = create_extensible_kv_cache(config, device, layout)
+    assert isinstance(cache, PooledExtensibleKVCache)
+    try:
+        views = allocate_kv_cache(
+            config, device, layout, allocate_pool=cache.allocate_pool
+        )
+        assert [cache.blocks_for_pool(i) for i in range(3)] == [1, 9, 1]
+        cache.warmup_committable_blocks = 100
+        assert [cache.warmup_blocks_for_pool(i) for i in range(3)] == [199, 9, 100]
+        cache.ensure_pool_blocks(0, 3)
+        with pytest.raises(ValueError, match="exceeds"):
+            cache.ensure_pool_blocks(1, 10)
+        views["target"][2].fill_(7)
+        views["state"][-1].fill_(13)
+        # Groups keep distinct physical blocks at the same local address.
+        assert views["draft"][0].count_nonzero().item() == 0
+        assert cache.blocks_within(cache.physical_bytes_for(1) - 1) == 0
+        budget = cache.physical_bytes_for(200)
+        fits = cache.blocks_within(budget)
+        assert 200 <= fits < cache.capacity_blocks
+        assert cache.physical_bytes_for(fits + 1) > budget
+        cache.commit(fits)
+        assert cache.physical_bytes == budget
+        final = copy.copy(config)
+        final.resize_pools(fits)
+        rebound = cache.committed_views(final, layout)
+        placements = cache.committed_kv_cache_tensors(final, layout, fits)
+        assert rebound is not None
+        for placement in placements:
+            (name,) = placement.layers
+            view = rebound[name]
+            assert view.data_ptr() == views[name].data_ptr()
+            assert view.shape[0] == final.num_blocks_for_pool(placement.pool_id)
+            assert view.untyped_storage().nbytes() == placement.size
+        assert (rebound["target"][2] == 7).all().item()
+        assert (rebound["state"][-1] == 13).all().item()
+        cache.commit(cache.min_committed_blocks, shrink=True)
+        assert [cache.blocks_for_pool(i) for i in range(3)] == [1, 9, 1]
+    finally:
+        cache.free()

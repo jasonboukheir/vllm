@@ -110,6 +110,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def on_multi_step_decode_end(self, num_reqs: int) -> None: ...
 
+    # Standalone AR prefill inserts a correction token in its KV cache.
+    draft_prefill_extra_tokens = 0
+
     @property
     def advance_draft_positions(self) -> bool:
         """Whether each draft step writes a new KV position."""
@@ -201,6 +204,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self._prepare_decode_inputs(
             input_batch, num_rejected, num_reqs, skip_attn, decode_batch_desc
         )
+        # The Qwen MTP drafter starts from the accepted target KV length,
+        # including rejections from the verification step just sampled.
+        self.kvarn_decode_host = None
+        if (
+            self.has_kvarn_draft
+            and input_batch.kvarn_host is not None
+            and not skip_attn
+        ):
+            host = input_batch.kvarn_host.for_draft(
+                input_batch.req_ids,
+                1,
+                self.draft_prefill_extra_tokens + num_speculative_steps,
+                self.max_model_len,
+            )
+            self.kvarn_decode_host = host.with_seq_lens(
+                host.seq_lens + self.draft_prefill_extra_tokens
+            )
 
         num_tokens_across_dp = (
             decode_batch_sync.num_tokens_across_dp
@@ -250,7 +270,13 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 slot_mappings_by_layer = build_slot_mappings_by_layer(
                     slot_mappings, self.kv_cache_config
                 )
+                host = self.kvarn_decode_host
+                if host is not None and self.advance_draft_positions:
+                    host = host.with_seq_lens(
+                        (host.seq_lens + step).clip(max=self.max_model_len)
+                    )
                 attn_metadata = self._build_uniform_attn_metadata(
+                    kvarn_host=host,
                     num_reqs=num_reqs,
                     batch_desc=batch_desc,
                     num_query_per_req=1,

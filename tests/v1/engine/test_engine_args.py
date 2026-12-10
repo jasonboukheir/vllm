@@ -421,7 +421,9 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
     from vllm.config.vllm import VllmConfig
 
     monkeypatch.setattr(
-        vllm.platforms, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(is_cuda_alike=lambda: True, is_xpu=lambda: False),
     )
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -601,7 +603,10 @@ def _nixl_config_for_extensible_kv_cache(
         # MultiConnector builds each child's KVTransferConfig, whose
         # kv_buffer_device defaults to the platform's device_type.
         SimpleNamespace(
-            device_type="cuda", is_cuda_alike=lambda: True, is_rocm=lambda: rocm
+            device_type="cuda",
+            is_cuda_alike=lambda: True,
+            is_rocm=lambda: rocm,
+            is_xpu=lambda: False,
         ),
     )
     monkeypatch.setattr(
@@ -618,6 +623,42 @@ def _nixl_config_for_extensible_kv_cache(
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
         kv_transfer_config=transfer,
     )
+
+
+@pytest.mark.parametrize("requested", [None, False, True])
+@pytest.mark.parametrize("external", [False, True])
+def test_xpu_extensible_cache_requires_opt_in_and_local_transfers(
+    monkeypatch, requested, external
+):
+    import vllm.platforms
+    from vllm.config.kv_transfer import KVCacheAccess
+    from vllm.config.vllm import VllmConfig
+
+    access = KVCacheAccess.REGISTERS if external else KVCacheAccess.IN_PROCESS
+    transfer = SimpleNamespace(
+        kv_cache_access=lambda: access,
+        uses_custom_mem_pool=lambda: False,
+    )
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch,
+        rocm=False,
+        requested=requested,
+        imex_channel=False,
+        transfer=transfer,
+    )
+    monkeypatch.setattr(
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda_alike=lambda: False, is_xpu=lambda: True, is_rocm=lambda: False
+        ),
+    )
+    if requested and external:
+        with pytest.raises(ValueError, match="in-process"):
+            VllmConfig._resolve_extensible_kv_cache(config)
+    else:
+        VllmConfig._resolve_extensible_kv_cache(config)
+        assert config.cache_config.enable_extensible_kv_cache is bool(requested)
 
 
 @pytest.mark.parametrize("rocm", [False, True])

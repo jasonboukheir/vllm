@@ -185,6 +185,9 @@ class _StoreJobSink:
         self._trigger = trigger
         self.jobs: dict[int, TransferJob] = {}
 
+    def physical_block_id(self, group_id: int, block_id: int) -> int:
+        return self._scheduler._physical_block_id(group_id, block_id)
+
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
@@ -261,6 +264,14 @@ class OffloadingConnectorScheduler:
         # skipped when it cannot read, and the store handlers do not run when
         # it cannot write.
         self.access_mode: OffloadAccessMode = spec.access_mode
+        # IDs are local to each physical pool. Keep transfer fences distinct
+        # when attention and recurrent pools reuse the same numeric ID.
+        assert kv_cache_config.kv_cache_pools is not None
+        self._num_physical_pools = len(kv_cache_config.kv_cache_pools)
+        self._group_pool_ids = tuple(
+            kv_cache_config.pool_id_for_group(group_id)
+            for group_id in range(len(kv_cache_config.kv_cache_groups))
+        )
         self._connector_stats = OffloadingConnectorStats()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -426,6 +437,10 @@ class OffloadingConnectorScheduler:
         job_id = self._job_counter
         self._job_counter += 1
         return job_id
+
+    def _physical_block_id(self, group_id: int, block_id: int) -> int:
+        # This identity survives changes to a pool's committed capacity.
+        return block_id * self._num_physical_pools + self._group_pool_ids[group_id]
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1088,7 +1103,7 @@ class OffloadingConnectorScheduler:
                 group_idx, num_locally_computed_tokens
             )
             self._current_batch_allocated_block_ids.update(
-                block.block_id
+                self._physical_block_id(group_idx, block.block_id)
                 for block in group_blocks[num_prefix_blocks:]
                 if block.block_id != 0
             )
@@ -1259,11 +1274,15 @@ class OffloadingConnectorScheduler:
                         group_idx, local_prefix_tokens
                     )
                     self._current_batch_allocated_block_ids.update(
-                        bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
+                        self._physical_block_id(group_idx, bid)
+                        for bid in group_blocks[num_prefix_blocks:]
+                        if bid != 0
                     )
 
         for copy in scheduler_output.kv_cache_block_copies or ():
-            self._current_batch_allocated_block_ids.add(copy.dst_block_id)
+            self._current_batch_allocated_block_ids.add(
+                self._physical_block_id(copy.group_id, copy.dst_block_id)
+            )
 
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
@@ -1292,7 +1311,12 @@ class OffloadingConnectorScheduler:
                     end = ends[i] if ends is not None else len(group_state.block_ids)
                     for j in range(start, end):
                         if (
-                            group_state.block_ids[j]
+                            self._physical_block_id(
+                                self.config.kv_group_configs[
+                                    config_group_idx
+                                ].group_idx,
+                                group_state.block_ids[j],
+                            )
                             in self._current_batch_allocated_block_ids
                         ):
                             group_state.block_ids[j] = 0

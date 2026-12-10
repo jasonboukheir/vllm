@@ -56,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCachePoolSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -451,6 +452,11 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         kv_cache_config=kv_cache_config,
     )
     assert attn_metadata == {"target": "Target"}
+
+    target_groups, _, filtered_block_sizes = init(active_layer_names={"target"})
+    assert filtered_block_sizes == kernel_block_sizes
+    assert [group.layer_names for group in target_groups[0]] == [["target"]]
+    assert workspaces == []
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -954,6 +960,50 @@ def test_allocate_compressed_mla_cache(
     )
 
     assert caches["layer.0"].shape == (expected_num_blocks, 1, expected_num_states, 128)
+
+
+def test_allocate_independent_pools_with_local_block_namespaces():
+    spec = new_kv_cache_spec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=2,
+        dtype=torch.float32,
+    )
+    block_counts = [3, 5]
+    tensors = []
+    for pool_id, num_blocks in enumerate(block_counts):
+        layer_stride, block_stride, _, _, _ = compute_layout_strides(
+            spec, num_blocks, 1, KVCacheLayout.LBHNC
+        )
+        tensors.append(
+            KVCacheTensor(
+                size=num_blocks * spec.page_size_bytes,
+                layers=[f"layer.{pool_id}"],
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+                pool_id=pool_id,
+            )
+        )
+    config = KVCacheConfig(
+        num_blocks=min(block_counts),
+        kv_cache_tensors=tensors,
+        kv_cache_groups=[
+            new_kv_cache_group([f"layer.{pool_id}"], spec) for pool_id in range(2)
+        ],
+        kv_cache_pools=[
+            KVCachePoolSpec(num_blocks=num_blocks, group_ids=[pool_id])
+            for pool_id, num_blocks in enumerate(block_counts)
+        ],
+    )
+
+    caches = allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBHNC)
+    assert [caches[f"layer.{i}"].shape[0] for i in range(2)] == block_counts
+    assert (
+        caches["layer.0"].untyped_storage().data_ptr()
+        != caches["layer.1"].untyped_storage().data_ptr()
+    )
+    caches["layer.0"][1].fill_(1)
+    assert not torch.any(caches["layer.1"][1])
 
 
 _DEVICES = [
@@ -1502,6 +1552,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
     layers = {}
     for name, sizes in [("target", [128]), ("draft", [128, 512])]:
         backend = SimpleNamespace(
+            get_name=lambda name=name: name,
             full_cls_name=lambda name=name: (__name__, name),
             get_supported_kernel_block_sizes=lambda _=None, sizes=sizes: sizes,
             get_supported_kernel_block_sizes_for_layers=lambda *_, sizes=sizes: sizes,

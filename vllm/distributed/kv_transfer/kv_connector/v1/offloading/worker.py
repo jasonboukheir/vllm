@@ -95,9 +95,9 @@ class OffloadingConnectorWorker:
         unpadded_page_size_bytes: dict[str, int] = {}
         # layer_name -> size of page in bytes
         page_size_bytes: dict[str, int] = {}
-        for kv_cache_group in selected_groups:
+        for group_id, kv_cache_group in zip(selected_group_ids, selected_groups):
             assert not kv_cache_group.host_resident
-            num_blocks = kv_cache_config.num_blocks
+            num_blocks = kv_cache_config.num_blocks_for_group(group_id)
             per_layer_specs = kv_cache_group.kv_cache_specs
             for layer_name, layer_kv_cache_spec in per_layer_specs.items():
                 ref = group_kernel_blocks(kv_caches[layer_name], num_blocks)
@@ -167,6 +167,7 @@ class OffloadingConnectorWorker:
         )
         if (
             packed_layer_name is not None
+            and not kv_cache_config.has_independent_kv_cache_pools
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
             (tensor,) = tensors_per_block[packed_layer_name]

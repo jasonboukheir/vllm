@@ -33,6 +33,10 @@ class StoreJobSink(Protocol):
     it.
     """
 
+    def physical_block_id(self, group_id: int, block_id: int) -> int:
+        """Return the pool-qualified identity for transfer fences."""
+        ...
+
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:

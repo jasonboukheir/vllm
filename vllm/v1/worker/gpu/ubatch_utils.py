@@ -195,6 +195,11 @@ def _slice_input_batch(
         query_start_loc_np=query_start_loc_np,
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+        kvarn_host=(
+            input_batch.kvarn_host.slice(req_start, req_stop, tokens_truncated)
+            if input_batch.kvarn_host is not None
+            else None
+        ),
         dcp_local_seq_lens=dcp_local_seq_lens,
         num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
         prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],

@@ -37,7 +37,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, MambaSpec
 from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.worker.cpu.attn_utils import (
@@ -85,6 +85,7 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
     raise_if_nan_logits,
+    zero_mamba_block_ids,
 )
 
 logger = init_logger(__name__)
@@ -439,7 +440,28 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             attn_groups_iter=(group for groups in self.attn_groups for group in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
+            num_blocks=[
+                self.kv_cache_config.num_blocks_for_group(i)
+                for i in range(self.kv_cache_config.num_managed_groups)
+            ],
+            group_pool_ids=[
+                self.kv_cache_config.pool_id_for_group(i)
+                for i in range(self.kv_cache_config.num_managed_groups)
+            ],
+        )
+        self.kv_block_zeroer.zero_block_ids([0])
+        zero_mamba_block_ids(
+            self.kv_cache_config,
+            self.compilation_config.static_forward_context,
+            [
+                (i, [0])
+                for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                if any(
+                    isinstance(spec, MambaSpec)
+                    for spec in group.kv_cache_specs.values()
+                )
+            ],
+            self.device,
         )
 
     @torch.inference_mode()
@@ -705,16 +727,32 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            self.kv_block_zeroer.zero_block_ids_by_group(
+                scheduler_output.new_block_ids_to_zero
+            )
+        if scheduler_output.new_mamba_block_ids_to_zero:
+            zero_mamba_block_ids(
+                self.kv_cache_config,
+                self.compilation_config.static_forward_context,
+                scheduler_output.new_mamba_block_ids_to_zero,
+                self.device,
+            )
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
-            )
+            if self.kv_cache_config.has_independent_kv_cache_pools:
+                copy_kv_cache_blocks_inplace(
+                    self.kv_cache_config,
+                    self.compilation_config.static_forward_context,
+                    scheduler_output.kv_cache_block_copies,
+                )
+            else:
+                copy_kv_cache_blocks_inplace(
+                    self.kv_caches,
+                    self.kv_cache_config.num_blocks,
+                    scheduler_output.kv_cache_block_copies,
+                )
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool

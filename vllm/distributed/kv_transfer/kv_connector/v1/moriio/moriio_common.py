@@ -629,7 +629,7 @@ class ReqMeta:
 
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
-    blocks_to_zero: set[int]
+    blocks_to_zero: set[tuple[int, int]]
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -646,7 +646,7 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.reqs_to_send: dict[ReqId, float] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.order_reads_after_compute_stream = False
-        self.unzeroed_read_block_ids: set[int] = set()
+        self.unzeroed_read_block_ids: set[tuple[int, int]] = set()
 
     def __repr__(self):
         return (

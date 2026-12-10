@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
 )
+from vllm.v1.worker.gpu.kvarn_metadata import KVarNHostBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import (
@@ -229,8 +230,8 @@ def init_attn_backend(
         ):
             attn_groups.append([])
             continue
-        if active_layer_names is not None:
-            layer_names = list(active_layer_names.intersection(layer_names))
+        if kernel_block_sizes is not None and active_layer_names is not None:
+            layer_names = [name for name in layer_names if name in active_layer_names]
 
         layer_type = cast(type[Any], AttentionLayerBase)
         attn_layers = get_layers_from_vllm_config(vllm_config, layer_type, layer_names)
@@ -274,6 +275,15 @@ def init_attn_backend(
     # by all backends within that group.
     if kernel_block_sizes is None:
         kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
+        if active_layer_names is not None:
+            # Target and draft use the same cache layout. Size it against both
+            # before selecting the metadata builders for this forward.
+            for groups in attn_groups:
+                for group in groups:
+                    group.layer_names = [
+                        name for name in group.layer_names if name in active_layer_names
+                    ]
+                groups[:] = [group for group in groups if group.layer_names]
 
     # Phase 3: create metadata builders and determine cudagraph support.
     attn_backend_workspace: torch.Tensor | None = None
@@ -405,6 +415,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
+    allocate_pool: Callable[[int, int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -426,6 +437,7 @@ def init_kv_cache(
                 vllm_config.cache_config.get_resolved_kv_cache_layout(),
                 kernel_block_sizes,
                 allocate=allocate,
+                allocate_pool=allocate_pool,
             )
     return bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
@@ -486,6 +498,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    kvarn_host: KVarNHostBatch | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -536,6 +549,17 @@ def build_attn_metadata(
                 logits_indices_padded=fast_prefill.logits_indices_padded,
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
+            )
+        if kvarn_host is not None and i in kvarn_host.block_tables:
+            common_attn_metadata_extra_kwargs.update(
+                block_table_cpu=kvarn_host.block_tables[i][:num_reqs],
+                seq_lens_cpu_exact=None
+                if kvarn_host.device_lengths
+                else kvarn_host.seq_lens[:num_reqs],
+                kvarn_page_lens_cpu=kvarn_host.seq_lens[:num_reqs]
+                if kvarn_host.device_lengths
+                else None,
+                rows_with_slots_cpu=kvarn_host.rows_with_slots[:num_reqs],
             )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,

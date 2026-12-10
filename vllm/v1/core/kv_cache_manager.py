@@ -156,6 +156,10 @@ class KVCacheManager:
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
+        if kv_cache_config.has_independent_kv_cache_pools and enable_kv_cache_events:
+            raise NotImplementedError(
+                "Independent KV cache pools require KV cache events to be disabled"
+            )
         self.metrics_collector = metrics_collector
         # FIXME: make prefix cache stats conditional on collect_stats. We still need
         # this comment because when the log stats is enabled there are still
@@ -194,6 +198,7 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers
             if manager.retains_longer_hit
         )
+        self.block_pools = self.coordinator.block_pools
         self.kv_cache_config = kv_cache_config
         # Full-attention groups hashed per block: their cached prefix of a
         # request grows one hash block at a time.
@@ -217,6 +222,9 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self.watermark_blocks_by_pool = tuple(
+            int(watermark * pool.num_gpu_blocks) for pool in self.block_pools
+        )
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
@@ -290,13 +298,16 @@ class KVCacheManager:
             request
         ):
             return num_tokens
-        block_size = self.block_pool.hash_block_size
+        block_size = self.block_pools[0].hash_block_size
         block_hashes = request.block_hashes
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+        while num_blocks < max_blocks and all(
+            self.coordinator.single_type_managers[group_id].block_pool.get_cached_block(
+                block_hashes[num_blocks], [group_id]
+            )
+            for group_id in self.prefix_probe_group_ids
         ):
             num_blocks += 1
         return num_blocks * block_size
@@ -436,7 +447,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
+        reserved_blocks: int | tuple[int, ...] = (),
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -464,7 +475,7 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_blocks: Number of free blocks that must be left available for
+            reserved_blocks: Free blocks per physical pool left available for
                 other in-flight sequences to complete. The actual allocation is only
                 made if it fits within (free blocks - reserved_blocks). Used to gate
                 async KV-connector loads so their initial allocation cannot consume
@@ -563,14 +574,14 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_blocks = 0
+        watermark_blocks_by_pool = (0,) * len(self.block_pools)
         # The watermark is applied to waiting/preempted requests only, and only
         # when there's at least one request already scheduled.
         if has_scheduled_reqs and request.status in (
             RequestStatus.WAITING,
             RequestStatus.PREEMPTED,
         ):
-            watermark_blocks = self.watermark_blocks
+            watermark_blocks_by_pool = self.watermark_blocks_by_pool
 
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
@@ -581,22 +592,32 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=full_num_tokens,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
-                apply_admission_cap=True,
-                prefill_end=prefill_end,
+            num_blocks_to_allocate = (
+                self.coordinator.get_num_blocks_to_allocate_by_pool(
+                    request_id=request.request_id,
+                    num_tokens=full_num_tokens,
+                    new_computed_blocks=new_computed_block_list,
+                    num_encoder_tokens=num_encoder_tokens,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=full_num_tokens,
+                    apply_admission_cap=True,
+                    prefill_end=prefill_end,
+                )
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
-            full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
-            )
-            if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+            shortfalls = [
+                required + watermark - pool.get_num_free_blocks()
+                for required, watermark, pool in zip(
+                    num_blocks_to_allocate,
+                    watermark_blocks_by_pool,
+                    self.block_pools,
+                    strict=True,
+                )
+            ]
+            full_sequence_shortfall = max(shortfalls)
+            if full_sequence_shortfall > 0 and (
+                self.reclaim_blocks is None or len(self.block_pools) != 1
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -619,7 +640,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate_by_pool(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -633,22 +654,25 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        deficit = required_blocks - available_blocks
-        if full_sequence_shortfall > 0:
-            deficit = max(deficit, full_sequence_shortfall)
-        # Blocks taken by the hook could evict this request's untouched hits.
-        if deficit > 0 and (
-            self.reclaim_blocks is None
-            or any(new_computed_block_list)
-            or not self.reclaim_blocks(
-                request.request_id,
-                deficit,
-                available_blocks - watermark_blocks,
-            )
+        if isinstance(reserved_blocks, int):
+            if reserved_blocks and len(self.block_pools) != 1:
+                raise ValueError("Reservations must identify each independent KV pool")
+            reserved_blocks = (reserved_blocks,) * len(self.block_pools)
+        elif not reserved_blocks:
+            reserved_blocks = (0,) * len(self.block_pools)
+        for required, watermark, pool, reserved in zip(
+            num_blocks_to_allocate, watermark_blocks_by_pool, self.block_pools,
+            reserved_blocks, strict=True,
         ):
-            return None
+            available = pool.get_num_free_blocks() - reserved - watermark
+            deficit = max(required - available, full_sequence_shortfall)
+            if deficit > 0 and (
+                len(self.block_pools) != 1
+                or self.reclaim_blocks is None
+                or any(new_computed_block_list)
+                or not self.reclaim_blocks(request.request_id, deficit, available)
+            ):
+                return None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
@@ -895,12 +919,23 @@ class KVCacheManager:
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
-    def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
-        ids: list[int] = []
-        for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
-        return ids
+    def take_new_block_ids(self) -> list[tuple[int, list[int]]]:
+        """Drain attention allocations with cache-group ownership intact."""
+        result: list[tuple[int, list[int]]] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            ids = mgr.take_new_block_ids()
+            if ids:
+                result.append((group_id, ids))
+        return result
+
+    def take_new_mamba_block_ids(self) -> list[tuple[int, list[int]]]:
+        """Drain recurrent allocations with cache-group ownership intact."""
+        result: list[tuple[int, list[int]]] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            ids = mgr.take_new_mamba_block_ids()
+            if ids:
+                result.append((group_id, ids))
+        return result
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
         """Re-record the request's blocks from start_token onwards for
@@ -920,17 +955,25 @@ class KVCacheManager:
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
-        for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
+        pending_copies: list[tuple[int, KVCacheBlock, KVCacheBlock]] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            pending_copies.extend(
+                (group_id, source_block, cow_block)
+                for source_block, cow_block in mgr.take_pending_cow_copies()
+            )
         copies = [
             KVCacheBlockCopy(
                 src_block_id=source_block.block_id,
                 dst_block_id=cow_block.block_id,
+                group_id=group_id,
             )
-            for source_block, cow_block in pending_copies
+            for group_id, source_block, cow_block in pending_copies
         ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+        retained_blocks = [
+            block
+            for _group_id, source_block, cow_block in pending_copies
+            for block in (source_block, cow_block)
+        ]
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:
@@ -942,7 +985,7 @@ class KVCacheManager:
             return 0
         return get_reusable_prefix_length(
             num_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.block_pools[0].num_hash_lookahead_tokens,
             alignment_tokens=self.state_checkpoint_alignment,
         )
 

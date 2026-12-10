@@ -274,6 +274,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
 
     positions = torch.tensor([1536], dtype=torch.int64)
     input_batch = SimpleNamespace(
+        kvarn_host=None,
         num_reqs=1,
         num_tokens=1,
         num_reqs_after_padding=1,
@@ -349,6 +350,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     is_prefilling = [False, True, True]
     query_start_loc = np.array([0, 4, 8, 12], dtype=np.int32)
     input_batch = SimpleNamespace(
+        kvarn_host=None,
         num_reqs=3,
         num_tokens=12,
         num_reqs_after_padding=3,
@@ -428,6 +430,7 @@ def _input_batch(
     return SimpleNamespace(
         num_reqs=num_reqs,
         num_reqs_after_padding=num_reqs_after_padding or num_reqs,
+        kvarn_host=None,
         num_tokens=num_tokens,
         num_tokens_after_padding=num_tokens,
         query_start_loc_np=query_start_loc,

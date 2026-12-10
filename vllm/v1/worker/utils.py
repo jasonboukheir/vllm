@@ -27,7 +27,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy, is_mamba_group
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -63,6 +63,7 @@ def _zero_kv_blocks_kernel(
     seg_page_sizes_ptr,
     block_ids_ptr,
     BLOCK_SIZE: tl.constexpr,
+    BYTE_SEGMENTS: tl.constexpr = False,
 ):
     """Zero KV cache blocks across all segments in a single launch.
 
@@ -92,7 +93,7 @@ def _zero_kv_blocks_kernel(
         return
     block_id = tl.load(block_ids_ptr + block_index)
     seg_addr = tl.load(seg_addrs_ptr + seg_index)
-    ptr = tl.cast(seg_addr, tl.pointer_type(tl.int32))
+    ptr = tl.cast(seg_addr, tl.pointer_type(tl.uint8 if BYTE_SEGMENTS else tl.int32))
     block_offset = block_id.to(tl.int64) * block_stride_el.to(tl.int64)
     cols = chunk_offset + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     tl.store(
@@ -116,8 +117,9 @@ class KVBlockZeroer:
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
         static_forward_context: dict[str, Any],
-        num_blocks: int,
+        num_blocks: int | Sequence[int],
         runner_only_attn_layers: set[str] | None = None,
+        group_pool_ids: Sequence[int] | None = None,
     ) -> None:
         """Precompute the absolute-address table for the Triton zeroing kernel.
 
@@ -130,54 +132,92 @@ class KVBlockZeroer:
         also covers the block's other layers -- safe, since block IDs are global pool
         indices and a newly allocated block owns its whole tile.
 
-        Block IDs from the scheduler reference logical blocks whose size
-        may differ from the kernel block size (virtual block splitting).
+        ``num_blocks`` is either the legacy shared-pool block count or one
+        logical block count per KV cache group. Block IDs from the scheduler
+        reference logical blocks whose size may differ from the kernel block
+        size (virtual block splitting).
         Each virtual block is represented as an independent segment so its
         physical block stride and zeroed page span remain independent.
 
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
         self.device = device
+        self._mamba_groups: dict[
+            int,
+            tuple[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None,
+                bool,
+                list[torch.Tensor],
+            ],
+        ] = {}
         self._meta: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
         ) = None
+        self._meta_by_pool: dict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]
+        ] = {}
+        self._group_pool_ids = (
+            tuple(group_pool_ids) if group_pool_ids is not None else None
+        )
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
         # Overlaid layers (packed layouts) share a base address but may have
         # different page sizes; keep the widest span per address so newly
         # allocated blocks are fully zeroed for every overlaying group.
-        seen_ptrs: dict[int, int] = {}
+        seen_ptrs: dict[tuple[int, int], int] = {}
         seg_addrs: list[int] = []
         seg_block_strides: list[int] = []
         seg_page_sizes: list[int] = []
+        seg_pool_ids: list[int] = []
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
             if not isinstance(spec, AttentionSpec):
                 continue
+            managed_layer_names = [
+                layer_name
+                for layer_name in group.layer_names
+                if layer_name not in runner_only_attn_layers
+            ]
+            if not managed_layer_names:
+                continue
             if group.kv_cache_group_id >= len(kernel_block_sizes):
                 continue
+            if self._group_pool_ids is None:
+                pool_id = 0
+            else:
+                if group.kv_cache_group_id >= len(self._group_pool_ids):
+                    raise ValueError(
+                        "physical pool ids must cover every KV cache group"
+                    )
+                pool_id = self._group_pool_ids[group.kv_cache_group_id]
+            if isinstance(num_blocks, int):
+                group_num_blocks = num_blocks
+            else:
+                if group.kv_cache_group_id >= len(num_blocks):
+                    raise ValueError(
+                        "logical block counts must cover every KV cache group"
+                    )
+                group_num_blocks = num_blocks[group.kv_cache_group_id]
             kernel_bs = kernel_block_sizes[group.kv_cache_group_id]
             assert spec.block_size % kernel_bs == 0
-            for layer_name in group.layer_names:
-                if layer_name in runner_only_attn_layers:
-                    continue
+            for layer_name in managed_layer_names:
                 kv = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv, torch.Tensor):
                     continue
                 if group.kernel_block_stride:
                     # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
+                    kv = group.map_kv_cache_to_manager_blocks(kv, group_num_blocks)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
 
-                assert kv.shape[0] % num_blocks == 0, (
+                assert kv.shape[0] % group_num_blocks == 0, (
                     f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
+                    f"multiple of {group_num_blocks} logical blocks"
                 )
-                ratio = kv.shape[0] // num_blocks
+                ratio = kv.shape[0] // group_num_blocks
 
                 el = kv.element_size()
                 block_stride_bytes = kv.stride(0) * el
@@ -200,7 +240,8 @@ class KVBlockZeroer:
                     assert (dp + off_bytes) % 4 == 0
                     for virtual_index in range(ratio):
                         addr = dp + off_bytes + virtual_index * block_stride_bytes
-                        if (idx := seen_ptrs.get(addr)) is not None:
+                        segment_key = (pool_id, addr)
+                        if (idx := seen_ptrs.get(segment_key)) is not None:
                             assert (
                                 seg_block_strides[idx]
                                 == logical_block_stride_bytes // 4
@@ -209,29 +250,113 @@ class KVBlockZeroer:
                                 seg_page_sizes[idx], kernel_page_bytes // 4
                             )
                             continue
-                        seen_ptrs[addr] = len(seg_addrs)
+                        seen_ptrs[segment_key] = len(seg_addrs)
                         seg_addrs.append(addr)
                         seg_block_strides.append(logical_block_stride_bytes // 4)
                         seg_page_sizes.append(kernel_page_bytes // 4)
+                        seg_pool_ids.append(pool_id)
 
         if not seg_addrs:
             self._meta = None
             return
 
-        max_page_size_el = max(seg_page_sizes)
-        blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
-        self._meta = (
-            torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
-            torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
-            torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
-            (max_page_size_el + blk_size - 1) // blk_size,
-            blk_size,
-            len(seg_addrs),
+        def make_meta(indices: Sequence[int]):
+            return self._segment_metadata(
+                [
+                    (seg_addrs[i], seg_block_strides[i], seg_page_sizes[i])
+                    for i in indices
+                ]
+            )
+
+        all_indices = list(range(len(seg_addrs)))
+        self._meta = make_meta(all_indices)
+        for pool_id in dict.fromkeys(seg_pool_ids):
+            self._meta_by_pool[pool_id] = make_meta(
+                [
+                    index
+                    for index, segment_pool_id in enumerate(seg_pool_ids)
+                    if segment_pool_id == pool_id
+                ]
+            )
+
+    def _segment_metadata(self, segments):
+        addresses, strides, sizes = zip(*segments)
+        max_size = max(sizes)
+        tile = min(1 << (max_size - 1).bit_length(), 1024)
+        return (
+            torch.tensor(addresses, dtype=torch.uint64, device=self.device),
+            torch.tensor(strides, dtype=torch.int64, device=self.device),
+            torch.tensor(sizes, dtype=torch.int64, device=self.device),
+            (max_size + tile - 1) // tile,
+            tile,
+            len(segments),
         )
 
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
+    def bind_mamba_groups(self, config: KVCacheConfig, context: Mapping) -> None:
+        """Build group-local state segments after cache allocation or rebinding."""
+        self._mamba_groups = {}
+        for group_id, group in enumerate(config.kv_cache_groups):
+            if not is_mamba_group(group):
+                continue
+            segments = set()
+            strided = []
+            for name in group.layer_names:
+                entry = context[name].kv_cache
+                states = entry if isinstance(entry, (list, tuple)) else (entry,)
+                for state in states:
+                    if not state.numel():
+                        continue
+                    # Permuted dense rows and block-row padding are both valid.
+                    row = state[0]
+                    span = 1
+                    for stride, size in sorted(zip(row.stride(), row.shape)):
+                        if size > 1:
+                            if stride != span:
+                                break
+                            span *= size
+                    if span != row.numel():
+                        strided.append(state)
+                        continue
+                    el = state.element_size()
+                    segments.add((state.data_ptr(), state.stride(0) * el, span * el))
+            byte_units = any(
+                stride % 4 or size % 4 or addr % 4 for addr, stride, size in segments
+            )
+            unit = 1 if byte_units else 4
+            meta = (
+                self._segment_metadata(
+                    [
+                        (addr, stride // unit, size // unit)
+                        for addr, stride, size in sorted(segments)
+                    ]
+                )
+                if segments
+                else None
+            )
+            self._mamba_groups[group_id] = (meta, byte_units, strided)
+
+    def zero_mamba_groups(
+        self, blocks_by_group: Sequence[tuple[int, list[int]]]
+    ) -> None:
+        for group_id, ids in blocks_by_group:
+            if not ids or group_id not in self._mamba_groups:
+                continue
+            meta, byte_units, strided = self._mamba_groups[group_id]
+            block_ids = sorted(set(ids))
+            if meta is not None:
+                self._zero_with_meta(meta, block_ids, byte_units)
+            if strided:
+                idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+                for state in strided:
+                    state.index_fill_(0, idx, 0)
+
+    def _zero_with_meta(
+        self,
+        meta: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int],
+        block_ids: list[int],
+        byte_units: bool = False,
+    ) -> None:
+        if not block_ids:
             return
         (
             seg_addrs,
@@ -240,7 +365,7 @@ class KVBlockZeroer:
             max_chunks,
             blk_size,
             n_segs,
-        ) = self._meta
+        ) = meta
         n_blocks = len(block_ids)
         idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
         grid = (n_blocks, n_segs, max_chunks)
@@ -250,7 +375,42 @@ class KVBlockZeroer:
             seg_page_sizes,
             idx,
             BLOCK_SIZE=blk_size,
+            **({"BYTE_SEGMENTS": True} if byte_units else {}),
         )
+
+    def zero_block_ids(self, block_ids: list[int]) -> None:
+        """Zero block IDs across every pool (used for the null block)."""
+        if not block_ids or self._meta is None:
+            return
+        self._zero_with_meta(self._meta, block_ids)
+
+    def zero_block_ids_by_group(
+        self, group_block_ids: Sequence[tuple[int, list[int]]]
+    ) -> None:
+        """Zero group-qualified IDs only in their physical backing pools."""
+        if not group_block_ids:
+            return
+        if self._group_pool_ids is None:
+            self.zero_block_ids(
+                list(
+                    dict.fromkeys(
+                        block_id
+                        for _, block_ids in group_block_ids
+                        for block_id in block_ids
+                    )
+                )
+            )
+            return
+
+        block_ids_by_pool: defaultdict[int, list[int]] = defaultdict(list)
+        for group_id, block_ids in group_block_ids:
+            if not 0 <= group_id < len(self._group_pool_ids):
+                raise ValueError(f"Invalid KV cache group id: {group_id}")
+            block_ids_by_pool[self._group_pool_ids[group_id]].extend(block_ids)
+        for pool_id, block_ids in block_ids_by_pool.items():
+            meta = self._meta_by_pool.get(pool_id)
+            if meta is not None:
+                self._zero_with_meta(meta, list(dict.fromkeys(block_ids)))
 
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
@@ -363,8 +523,16 @@ class AttentionGroup:
     ) -> CommonAttentionMetadata:
         if self.kernel_block_size is None:
             return common_attn_metadata
+        cpu_table = common_attn_metadata.block_table_cpu
+        if cpu_table is not None:
+            ratio = self.kv_cache_spec.block_size // self.kernel_block_size
+            stride = self.kernel_block_stride or ratio
+            cpu_table = (
+                cpu_table[:, :, None] * stride + np.arange(ratio, dtype=np.int32)
+            ).reshape(cpu_table.shape[0], cpu_table.shape[1] * ratio)
         return replace(
             common_attn_metadata,
+            block_table_cpu=cpu_table,
             block_table_tensor=self.map_to_kernel_block_table(
                 common_attn_metadata.block_table_tensor, ubatch_idx
             ),
@@ -599,12 +767,13 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
+    allocate_pool: Callable[[int, int], torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
-    Every KVCacheTensor places its layers in the same backing allocation: layer `l` of
-    block `b` starts at `offset + l * layer_stride + b * block_stride`. Cache
-    groups overlay each other, so tensors may address the same bytes.
+    Each physical pool has one backing allocation. Within it, layer ``l`` of
+    block ``b`` starts at ``offset + l * layer_stride + b * block_stride``. Cache
+    groups in the same pool overlay each other.
 
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
@@ -612,19 +781,29 @@ def allocate_kv_cache(
     if not kv_cache_config.kv_cache_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
-    raw_size = sizes.pop()
     # Create the wvSplitKrc workspaces before the backing allocation and any capture.
     if current_platform.is_rocm():
         warmup_rocm_skinny_gemm_workspaces(device)
-    if allocate is not None:
-        buf = allocate(raw_size)
-    else:
-        buf = _allocate_kv_cache_buffer(raw_size, device)
+    buffers: dict[int, torch.Tensor] = {}
+    pool_sizes: dict[int, int] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        pool = tensor.pool_id
+        if pool in pool_sizes and pool_sizes[pool] != tensor.size:
+            raise ValueError(f"KV cache tensors in pool {pool} disagree on size")
+        pool_sizes[pool] = tensor.size
+    for pool, size in pool_sizes.items():
+        if allocate_pool is not None:
+            buffers[pool] = allocate_pool(pool, size)
+        elif allocate is not None:
+            if len(pool_sizes) != 1:
+                raise ValueError("Multiple KV pools require a pool-aware allocator")
+            buffers[pool] = allocate(size)
+        else:
+            buffers[pool] = _allocate_kv_cache_buffer(size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
+        buf = buffers[tensor.pool_id]
         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
@@ -1021,14 +1200,54 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
 
 
 def copy_kv_cache_blocks_inplace(
-    kv_caches: Iterable[torch.Tensor],
-    num_blocks: int,
+    kv_caches: Iterable[torch.Tensor] | KVCacheConfig,
+    num_blocks: int | Mapping[str, Attention],
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
 ) -> None:
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    if isinstance(kv_caches, KVCacheConfig):
+        kv_cache_config = kv_caches
+        if not isinstance(num_blocks, Mapping):
+            raise TypeError("forward context is required with KVCacheConfig")
+        forward_context = num_blocks
+        copies_by_pool: defaultdict[int, list[KVCacheBlockCopy]] = defaultdict(list)
+        for copy in kv_cache_block_copies:
+            pool_id = kv_cache_config.pool_id_for_group(copy.group_id)
+            copies_by_pool[pool_id].append(copy)
+
+        assert kv_cache_config.kv_cache_pools is not None
+        for pool_id, copies in copies_by_pool.items():
+            pool = kv_cache_config.kv_cache_pools[pool_id]
+            pool_caches: list[torch.Tensor] = []
+            for group_id in pool.group_ids:
+                group = kv_cache_config.kv_cache_groups[group_id]
+                for layer_name in group.layer_names:
+                    layer = forward_context[layer_name]
+                    if getattr(layer, "use_flashinfer_replayssm", False):
+                        pool_caches.extend(
+                            (
+                                layer._replayssm_ring_start,
+                                layer._replayssm_prev_num_accepted,
+                            )
+                        )
+                    entry = layer.kv_cache
+                    if isinstance(entry, (list, tuple)):
+                        pool_caches.extend(entry)
+                    else:
+                        pool_caches.append(entry)
+            copy_kv_cache_blocks_inplace(
+                pool_caches, kv_cache_config.num_blocks_for_pool(pool_id), copies
+            )
+        return
+
+    if not isinstance(num_blocks, int):
+        raise TypeError("num_blocks must be an integer with a cache iterable")
+    indices_np = np.asarray(
+        [(copy.src_block_id, copy.dst_block_id) for copy in kv_cache_block_copies],
+        dtype=np.int64,
+    )
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -1101,6 +1320,34 @@ def copy_kv_cache_blocks_inplace(
     src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
     for blocks in block_views:
         blocks[dst] = blocks[src]
+
+
+def zero_mamba_block_ids(
+    kv_cache_config: KVCacheConfig,
+    forward_context: Mapping[str, Attention],
+    blocks_by_group: Sequence[tuple[int, list[int]]],
+    device: torch.device,
+) -> None:
+    """Zero recurrent states without applying local IDs to another pool."""
+    for group_id, block_ids in blocks_by_group:
+        if not block_ids:
+            continue
+        group = kv_cache_config.kv_cache_groups[group_id]
+        if not is_mamba_group(group):
+            continue
+        indices = async_tensor_h2d(
+            sorted(set(block_ids)), device=device, dtype=torch.int64
+        )
+        seen_ptrs: set[int] = set()
+        for layer_name in group.layer_names:
+            entry = forward_context[layer_name].kv_cache
+            states = entry if isinstance(entry, (list, tuple)) else (entry,)
+            for state in states:
+                ptr = state.data_ptr()
+                if ptr in seen_ptrs:
+                    continue
+                seen_ptrs.add(ptr)
+                state.index_fill_(0, indices, 0)
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

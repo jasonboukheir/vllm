@@ -60,11 +60,15 @@ def _select_swap_blocks_fn(
     # valid for pinned host memory.
     if gpu_to_cpu or not host_memory_is_pinned:
         return ops.swap_blocks_batch
+    if current_platform.is_xpu():
+        # The handler retains its pinned arena. The manager holds a page
+        # reference for this load until get_finished reports the end event.
+        return ops.swap_blocks_batch_immutable_src
     # Fall back to the C++ DMA path on platforms where Triton isn't usable
     # (e.g. ROCm host mappings) or where GPU kernels cannot directly
     # dereference CPU pointers (XPU lacks CUDA's unified virtual address space,
     # so the Triton kernel's tl.load(cpu_ptr) is invalid on XPU).
-    if not HAS_TRITON or current_platform.is_xpu() or current_platform.is_rocm():
+    if not HAS_TRITON or current_platform.is_rocm():
         return ops.swap_blocks_batch
     page_sizes = [r.page_size_bytes for g in layer_refs_per_group for r in g]
     # Triton wins only on small, 8-byte-aligned payloads.

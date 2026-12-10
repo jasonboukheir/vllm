@@ -190,6 +190,7 @@ def _make_reader(
     worker._recving_transfers = defaultdict(dict)
     worker._recving_transfers_start = {}
     worker._recving_transfers_callback_addr = {}
+    worker._read_attn_group_ids = tuple(range(worker._num_attn_transfer_groups))
     worker._recving_local_blocks = {}
     worker._reads_issued_this_step = []
     worker._invalid_block_ids = set()

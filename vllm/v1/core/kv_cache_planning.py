@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCachePoolSpec,
     KVCacheSpec,
     KVCacheStage,
     KVCacheTensor,
@@ -966,6 +967,23 @@ def get_kv_cache_groups(
         if not isinstance(v.spec, HiddenStateCacheSpec)
     }
 
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
+    if (
+        isinstance(cache_dtype, str)
+        and cache_dtype.startswith("kvarn_")
+        and not cache_dtype.startswith("kvarn_mla")
+        and any(issubclass(lc.manager_cls, MambaManager) for lc in filtered_spec.values())
+    ):
+        # Each table has its own physical pool, so its page stride is independent.
+        groups = []
+        for bucket in _bucket_layers(filtered_spec):
+            by_spec: dict[KVCacheSpec, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+            for name, layer in bucket.items():
+                by_spec[layer.spec][name] = layer
+            groups.extend(KVCacheGroup.from_layers(layers) for layers in by_spec.values())
+        groups.extend(KVCacheGroup.from_layers({n: layer_configs[n]}) for n in hidden_specs)
+        return groups
+
     if packed_groups := _get_packed_kv_cache_groups(vllm_config, filtered_spec):
         # Block-outermost blocks are strided by the widest group, so hidden
         # groups need no page alignment.
@@ -1083,6 +1101,9 @@ def _max_memory_usage_bytes_from_groups(
     kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
     if not kv_cache_groups:
         return 0
+
+    if _uses_independent_kvarn_pools(vllm_config, kv_cache_groups):
+        return _independent_pool_bytes_for_requests(vllm_config, kv_cache_groups, 1)
 
     bytes_per_block = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
@@ -1396,6 +1417,26 @@ def get_kv_cache_configs(
             if not groups:
                 adjusted_memory.append(avail_mem)
                 continue
+            if _uses_independent_kvarn_pools(vllm_config, groups):
+                if override < 1:
+                    raise ValueError(
+                        "num_gpu_blocks_override must include a null block"
+                    )
+                override_memory = _independent_pool_bytes_for_requests(
+                    vllm_config, groups, 1, attention_blocks=override - 1
+                ) + _null_block_bytes(vllm_config, groups)
+                if override_memory > avail_mem:
+                    raise ValueError(
+                        "num_gpu_blocks_override exceeds profiled KV cache memory: "
+                        f"required {override_memory} bytes, available {avail_mem} bytes"
+                    )
+                adjusted_memory.append(override_memory)
+                logger.info(
+                    "Overriding each attention KV pool to %d blocks (including null); "
+                    "retaining bounded recurrent and sliding-window pools",
+                    override,
+                )
+                continue
             bytes_per_block = _pool_bytes_per_block_from_builder(
                 builder, vllm_config, groups
             )
@@ -1412,7 +1453,12 @@ def get_kv_cache_configs(
     # still uses the full memory.
     check_memory = [
         (
-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            avail_mem
+            - (
+                _null_block_bytes(vllm_config, groups)
+                if _uses_independent_kvarn_pools(vllm_config, groups)
+                else _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+            )
             if groups
             else avail_mem
         )
@@ -1437,6 +1483,14 @@ def get_kv_cache_configs(
         assert sum(len(group.layer_names) for group in projected_groups) == len(
             layer_configs_one_worker
         ), "Some layers are not assigned to any group."
+        if _uses_independent_kvarn_pools(vllm_config, projected_groups):
+            kv_cache_configs.append(
+                _get_independent_kv_cache_config(
+                    vllm_config, projected_groups, available_memory_one_worker
+                )
+            )
+            continue
+
         bytes_per_block = _pool_bytes_per_block_from_builder(
             builder, vllm_config, projected_groups
         )
@@ -1449,22 +1503,55 @@ def get_kv_cache_configs(
             )
         )
 
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
-    min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
-    )
-    for i, kv_cache_config in enumerate(kv_cache_configs):
-        if kv_cache_config.num_blocks == min_num_blocks:
-            continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
+    if any(config.has_independent_kv_cache_pools for config in kv_cache_configs):
+        # Reconcile each physical namespace independently across workers. KVarN
+        # attention and recurrent pools intentionally have different policies, so
+        # one legacy num_blocks ratio cannot describe both.
+        num_pools = len(kv_cache_configs[0].kv_cache_pools or ())
+        assert all(
+            len(config.kv_cache_pools or ()) == num_pools for config in kv_cache_configs
         )
+        min_pool_blocks = [
+            min(config.num_blocks_for_pool(pool_id) for config in kv_cache_configs)
+            for pool_id in range(num_pools)
+        ]
+        for kv_cache_config in kv_cache_configs:
+            assert kv_cache_config.kv_cache_pools is not None
+            old_pool_blocks = [
+                pool.num_blocks for pool in kv_cache_config.kv_cache_pools
+            ]
+            if old_pool_blocks == min_pool_blocks:
+                continue
+            kv_cache_config.kv_cache_pools = [
+                replace(pool, num_blocks=num_blocks)
+                for pool, num_blocks in zip(
+                    kv_cache_config.kv_cache_pools, min_pool_blocks
+                )
+            ]
+            kv_cache_config.kv_cache_tensors = _plan_independent_kv_tensors(
+                vllm_config, kv_cache_config.kv_cache_groups, min_pool_blocks
+            )
+            kv_cache_config.num_blocks = min(min_pool_blocks)
+
+    else:
+        # Change the num_blocks of each rank to the smallest among all ranks.
+        # We also need to shrink the tensor size proportionally to avoid
+        # allocating unused memory.
+        min_num_blocks = min(
+            kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+        )
+        for i, kv_cache_config in enumerate(kv_cache_configs):
+            if kv_cache_config.num_blocks == min_num_blocks:
+                continue
+            # Re-plan with exactly the smallest rank's block count, so strides and
+            # offsets stay consistent with the shrunken allocation.
+            kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+            )
+
+    _validate_kv_transfer_pool_compat(vllm_config, kv_cache_configs)
 
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
@@ -1607,15 +1694,27 @@ def shrink_kv_cache_configs(
     """
     builder = get_kv_cache_config_builder(vllm_config)
     for kv_cache_config in kv_cache_configs:
+        if kv_cache_config.has_independent_kv_cache_pools:
+            counts = kv_cache_config.resized_pool_counts(num_blocks)
+            for i, group in enumerate(kv_cache_config.kv_cache_groups):
+                required = group.max_allocated_blocks_per_request(vllm_config)
+                if counts[kv_cache_config.pool_id_for_group(i)] - 1 < required:
+                    raise ValueError(
+                        f"Measured KV capacity cannot serve max_model_len="
+                        f"{vllm_config.model_config.max_model_len} for group {i}"
+                    )
+            kv_cache_config.kv_cache_tensors = [
+                replace(
+                    tensor,
+                    size=tensor.size
+                    * counts[tensor.pool_id]
+                    // kv_cache_config.num_blocks_of(tensor),
+                )
+                for tensor in kv_cache_config.kv_cache_tensors
+            ]
+            kv_cache_config.resize_pools(num_blocks)
+            continue
         assert num_blocks <= kv_cache_config.num_blocks
-        kv_cache_config.kv_cache_tensors = [
-            tensor
-            if tensor.host_resident
-            else replace(
-                tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
-            )
-            for tensor in kv_cache_config.kv_cache_tensors
-        ]
         groups = kv_cache_config.kv_cache_groups
         if groups:
             # The null block is held back by the BlockPool, as in the capacity
@@ -1628,7 +1727,15 @@ def shrink_kv_cache_configs(
                 * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
                 after_warmup=True,
             )
-        kv_cache_config.num_blocks = num_blocks
+        kv_cache_config.kv_cache_tensors = [
+            tensor
+            if tensor.host_resident
+            else replace(
+                tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
+            )
+            for tensor in kv_cache_config.kv_cache_tensors
+        ]
+        kv_cache_config.resize_pools(num_blocks)
 
 
 def finalize_extensible_kv_cache(
@@ -1650,27 +1757,294 @@ def finalize_extensible_kv_cache(
         for times in compilation_times
         if times.num_kv_blocks is not None
     )
-    num_blocks = min(block_counts, default=scheduler_kv_cache_config.num_blocks)
-    num_blocks = min(num_blocks, scheduler_kv_cache_config.num_blocks)
+    num_blocks = min(
+        block_counts, default=scheduler_kv_cache_config.extensible_capacity
+    )
+    num_blocks = min(num_blocks, scheduler_kv_cache_config.extensible_capacity)
     if vllm_config.model_config.original_max_model_len == -1:
         # The context length was fitted to the reserved capacity, before CUDA
         # graphs and warmup took their share; fit it again to the measured one.
         builder = get_kv_cache_config_builder(vllm_config)
         groups_per_worker = [config.kv_cache_groups for config in kv_cache_configs]
-        available_memory = [
-            (num_blocks - 1)
-            * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-            if groups
-            else 0
-            for groups in groups_per_worker
-        ]
+        available_memory = []
+        for config, groups in zip(kv_cache_configs, groups_per_worker, strict=True):
+            if config.has_independent_kv_cache_pools:
+                counts = config.resized_pool_counts(num_blocks)
+                sizes = _get_kv_cache_bytes_per_block
+                layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                available_memory.append(
+                    sum(
+                        (counts[config.pool_id_for_group(i)] - 1)
+                        * sizes([group], layout)
+                        for i, group in enumerate(groups)
+                    )
+                )
+            else:
+                available_memory.append(
+                    (num_blocks - 1)
+                    * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+                    if groups
+                    else 0
+                )
         _auto_fit_max_model_len(
             builder, vllm_config, groups_per_worker, available_memory, after_warmup=True
         )
     shrink_kv_cache_configs(
         vllm_config, kv_cache_configs + [scheduler_kv_cache_config], num_blocks
     )
-    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
     if scheduler_kv_cache_config.kv_cache_groups:
         update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
     return num_blocks
+
+
+def _uses_independent_kvarn_pools(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
+) -> bool:
+    cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
+    return (
+        isinstance(cache_dtype, str)
+        and cache_dtype.startswith("kvarn_")
+        and not cache_dtype.startswith("kvarn_mla")
+        and len(kv_cache_groups) > 1
+        and not any(group.host_resident for group in kv_cache_groups)
+        and any(issubclass(group.manager_cls, MambaManager) for group in kv_cache_groups)
+    )
+
+
+def _independent_pool_bytes_for_requests(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_requests: int,
+    *,
+    attention_blocks: int | None = None,
+) -> int:
+    """Size usable pages, optionally overriding each full-attention pool's blocks.
+
+    Null pages are excluded. Bounded pools retain every recurrent/draft slot.
+    """
+    max_num_seqs = getattr(
+        getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1
+    )
+    return sum(
+        _get_kv_cache_bytes_per_block(
+            [group], vllm_config.cache_config.get_resolved_kv_cache_layout()
+        )
+        * (
+            max_num_seqs * group.max_allocated_blocks_per_request(vllm_config)
+            if issubclass(group.manager_cls, (MambaManager, SlidingWindowManager))
+            else (
+                attention_blocks
+                if attention_blocks is not None
+                else num_requests * group.max_allocated_blocks_per_request(vllm_config)
+            )
+        )
+        for group in kv_cache_groups
+    )
+
+
+def _null_block_bytes(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
+) -> int:
+    if _uses_independent_kvarn_pools(vllm_config, kv_cache_groups):
+        return sum(
+            _get_kv_cache_bytes_per_block(
+                [group], vllm_config.cache_config.get_resolved_kv_cache_layout()
+            )
+            for group in kv_cache_groups
+        )
+    return _pool_bytes_per_block(vllm_config, kv_cache_groups)
+
+
+def _plan_independent_kv_tensors(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    counts: list[int],
+) -> list[KVCacheTensor]:
+    tensors = []
+    for pool_id, (group, count) in enumerate(zip(groups, counts, strict=True)):
+        if group.kv_cache_specs:
+            config = get_kv_cache_config_from_groups(vllm_config, [group], count)
+            tensors.extend(replace(t, pool_id=pool_id) for t in config.kv_cache_tensors)
+    return tensors
+
+
+def _uses_independent_cpu_offload(vllm_config: VllmConfig) -> bool:
+    config = getattr(vllm_config, "kv_transfer_config", None)
+    return bool(
+        config is not None
+        and config.kv_connector == "OffloadingConnector"
+        and config.kv_connector_extra_config.get("spec_name")
+        == "IndependentCPUOffloadingSpec"
+    )
+
+
+def _validate_kv_transfer_pool_compat(
+    vllm_config: VllmConfig, kv_cache_configs: list[KVCacheConfig]
+) -> None:
+    """Reject connectors until their block IDs include physical pool ownership."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        kv_transfer_config is not None
+        and kv_transfer_config.is_kv_transfer_instance
+        and any(config.has_independent_kv_cache_pools for config in kv_cache_configs)
+        and not _uses_independent_cpu_offload(vllm_config)
+    ):
+        raise NotImplementedError(
+            f"KV connector {kv_transfer_config.kv_connector} does not yet support "
+            "independent KV cache pools"
+        )
+
+
+def _get_independent_kv_cache_config(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    available_memory: int,
+) -> KVCacheConfig:
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    for group in kv_cache_groups:
+        validate_kv_cache_layout(layout, [group])
+    blocks_per_request = [
+        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
+    ]
+    bytes_per_group_block = [
+        _get_kv_cache_bytes_per_block([group], layout) for group in kv_cache_groups
+    ]
+    max_num_seqs = getattr(
+        getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1
+    )
+
+    # Every namespace owns one null block. Recurrent state has a fixed
+    # per-live-request cost, while attention pages are shared dynamically
+    # among short and long requests. Reserve Mamba for the scheduler's
+    # concurrency ceiling, then spend the remaining budget on attention.
+    pool_block_counts = [1] * len(kv_cache_groups)
+    for group_id, (group, request_blocks) in enumerate(
+        zip(kv_cache_groups, blocks_per_request)
+    ):
+        if issubclass(group.manager_cls, (MambaManager, SlidingWindowManager)):
+            pool_block_counts[group_id] += max_num_seqs * request_blocks
+
+    reserved_bytes = sum(
+        block_count * block_bytes
+        for block_count, block_bytes in zip(pool_block_counts, bytes_per_group_block)
+    )
+    if reserved_bytes > available_memory:
+        raise ValueError(
+            "Insufficient KV cache memory to reserve Mamba state for "
+            f"max_num_seqs={max_num_seqs}: required {reserved_bytes} bytes, "
+            f"available {available_memory} bytes"
+        )
+
+    attention_group_ids = [
+        group_id
+        for group_id, group in enumerate(kv_cache_groups)
+        if not issubclass(group.manager_cls, (MambaManager, SlidingWindowManager))
+    ]
+    assert attention_group_ids
+    token_quantum = math.lcm(
+        *(
+            kv_cache_groups[group_id].block_size
+            for group_id in attention_group_ids
+        )
+    )
+    blocks_per_quantum = {
+        group_id: token_quantum // kv_cache_groups[group_id].block_size
+        for group_id in attention_group_ids
+    }
+    bytes_per_quantum = sum(
+        bytes_per_group_block[group_id] * blocks_per_quantum[group_id]
+        for group_id in attention_group_ids
+    )
+    max_model_len = vllm_config.model_config.max_model_len
+    override = getattr(vllm_config.cache_config, "num_gpu_blocks_override", None)
+    recurrent_reserve = max_num_seqs
+    if _uses_independent_cpu_offload(vllm_config):
+        # Completed Mamba states can remain referenced by in-flight host stores
+        # after their request moves on to its next state.
+        recurrent_reserve = (
+            vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "recurrent_state_reserve_blocks", 0
+            )
+        )
+        if type(recurrent_reserve) is not int or recurrent_reserve < 0:
+            raise ValueError(
+                "recurrent_state_reserve_blocks must be a nonnegative integer"
+            )
+        recurrent_reserve = min(recurrent_reserve, max_num_seqs)
+    if (
+        override is None
+        and getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+        and recurrent_reserve
+    ):
+        checkpoint_groups = [
+            group_id
+            for group_id, group in enumerate(kv_cache_groups)
+            if issubclass(group.manager_cls, MambaManager)
+            and isinstance(group.manager_config.params, MambaManager.Params)
+            and group.manager_config.params.enable_prefix_caching
+        ]
+        if checkpoint_groups:
+            # Live recurrent slots alone can evict every reusable state
+            # during a full batch. Keep up to one extra checkpoint per
+            # sequence, without spending the attention pages needed for
+            # one maximum-length request.
+            checkpoint_bytes = sum(bytes_per_group_block[i] for i in checkpoint_groups)
+            min_attention_bytes = cdiv(max_model_len, token_quantum) * bytes_per_quantum
+            spare_bytes = max(
+                available_memory - reserved_bytes - min_attention_bytes, 0
+            )
+            checkpoint_blocks = min(recurrent_reserve, spare_bytes // checkpoint_bytes)
+            for group_id in checkpoint_groups:
+                pool_block_counts[group_id] += checkpoint_blocks
+            reserved_bytes += checkpoint_blocks * checkpoint_bytes
+            logger.info(
+                "Reserved %d extra recurrent prefix checkpoints per pool "
+                "while preserving max_model_len=%d",
+                checkpoint_blocks,
+                max_model_len,
+            )
+    num_quanta = (available_memory - reserved_bytes) // bytes_per_quantum
+    for group_id in attention_group_ids:
+        pool_block_counts[group_id] = (
+            override
+            if override is not None
+            else 1 + num_quanta * blocks_per_quantum[group_id]
+        )
+    allocated_bytes = sum(
+        count * size for count, size in zip(pool_block_counts, bytes_per_group_block)
+    )
+    if allocated_bytes > available_memory:
+        raise ValueError(
+            "num_gpu_blocks_override exceeds profiled KV cache memory: "
+            f"required {allocated_bytes} bytes, available {available_memory} bytes"
+        )
+    attention_capacity_tokens = min(
+        (pool_block_counts[i] - 1) * kv_cache_groups[i].block_size
+        for i in attention_group_ids
+    )
+    if attention_capacity_tokens < max_model_len:
+        raise ValueError(
+            "Insufficient attention KV cache after reserving Mamba state "
+            f"for max_num_seqs={max_num_seqs}: capacity "
+            f"{attention_capacity_tokens} tokens, required {max_model_len}"
+        )
+    kv_cache_pools = [
+        KVCachePoolSpec(
+            num_blocks=num_blocks,
+            group_ids=[group_id],
+            blocks_per_quantum=blocks_per_quantum.get(group_id, 0),
+        )
+        for group_id, num_blocks in enumerate(pool_block_counts)
+    ]
+    return KVCacheConfig(
+        num_blocks=min(pool_block_counts),
+        kv_cache_tensors=_plan_independent_kv_tensors(
+            vllm_config, kv_cache_groups, pool_block_counts
+        ),
+        kv_cache_groups=kv_cache_groups,
+        prefix_cache_retention_interval=(
+            vllm_config.cache_config.prefix_cache_retention_interval
+        ),
+        kv_cache_pools=kv_cache_pools,
+    )
