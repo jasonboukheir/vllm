@@ -27,6 +27,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.mamba.recoverssm_utils import uses_gdn_replayssm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -200,7 +201,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         if self.defer_shared_add:
             assert self.shared_expert is not None
             self._shared_stream = (
-                None if current_platform.is_xpu() or envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+                None
+                if current_platform.is_xpu() or envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+                else aux_stream()
             )
             if self._shared_stream is not None:
                 self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
@@ -611,7 +614,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
             return
         # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
-        device = next((p.device for p in self.parameters() if p.device.type in ("cuda", "xpu")), None)
+        device = next(
+            (p.device for p in self.parameters() if p.device.type in ("cuda", "xpu")),
+            None,
+        )
         if device is None:
             return
         for buffer in buffers:
@@ -702,7 +708,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 prev_block_output=block_output,
                 prev_injection=injection,
                 capture=(
-                    aux_hidden_states if layer_idx in self.aux_hidden_state_layers else None
+                    aux_hidden_states
+                    if layer_idx in self.aux_hidden_state_layers
+                    else None
                 ),
                 positions=positions,
                 input_ids=input_ids,
@@ -969,7 +977,7 @@ class Qwen4ExpForCausalLM(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+            uses_gdn_replayssm(vllm_config.cache_config),
         )
 
     @classmethod
@@ -993,7 +1001,9 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if uses_gdn_replayssm(cache_config)
+            else None,
         )
 
     @classmethod
@@ -1022,6 +1032,7 @@ class Qwen4ExpForCausalLM(
     ) -> MambaStateCopyFuncsByType:
         copy_funcs_by_type = {
             MambaAttentionBackendEnum.GDN_ATTN: cls.get_mamba_state_copy_func(),
+            MambaAttentionBackendEnum.QWEN_GDN_ATTN: cls.get_mamba_state_copy_func(),
             MambaAttentionBackendEnum.SHORT_CONV: (
                 MambaStateCopyFuncCalculator.short_conv_state_copy_func()
             ),
@@ -1295,7 +1306,7 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
-    def get_mamba_state_shape_from_config(
+    def get_mamba_state_shape_from_config(  # type: ignore[override]
         cls,
         vllm_config: VllmConfig,
     ) -> MambaStateShapes:
