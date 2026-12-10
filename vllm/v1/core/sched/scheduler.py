@@ -161,10 +161,23 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
+        self._last_wide_prefill = None
+        self._capacity_wait = None
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
         self.max_model_len = vllm_config.model_config.max_model_len
+        self._qwen4_cpu_replay = (
+            vllm_config.device_config.device_type == "xpu"
+            and vllm_config.model_config.architecture
+            == "Qwen4MoeForConditionalGeneration"
+            and vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_connector == "OffloadingConnector"
+            and vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "spec_name", "CPUOffloadingSpec"
+            )
+            in ("CPUOffloadingSpec", "IndependentCPUOffloadingSpec")
+        )
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
             and self.kv_events_config.enable_kv_cache_events
@@ -787,6 +800,146 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _waiting_for_shared_prefix(
+        self, request: Request, owners: Iterable[Request]
+    ) -> bool:
+        if (
+            not self.adaptive_long_prefill_threshold
+            or self.policy != SchedulingPolicy.FCFS
+            or request.status != RequestStatus.WAITING
+            or request.num_computed_tokens
+            or request.num_prompt_tokens <= self.max_num_scheduled_tokens
+            or not self.kv_cache_manager.prefix_cache_lookup_enabled(request)
+        ):
+            return False
+        # Chained hashes cover every earlier token, cache salt, LoRA, and
+        # multimodal input. Wait only for a prefix the owner can publish.
+        for owner in owners:
+            boundary = get_reusable_prefix_length(
+                owner.num_prompt_tokens,
+                self.num_hash_lookahead_tokens,
+                alignment_tokens=self.block_size,
+            )
+            index = boundary // self.hash_block_size - 1
+            if (
+                boundary <= request.get_max_cache_hit_length()
+                and boundary > self.max_num_scheduled_tokens
+                and 0 <= index < min(len(request.block_hashes), len(owner.block_hashes))
+                and (
+                    owner.num_computed_tokens < boundary
+                    or owner.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                    # Two independent histories cannot fit. A live GPU fork
+                    # shares the recurrent target and draft suffix during
+                    # verification. Wait for the owner's complete CPU copy.
+                    or (
+                        self._qwen4_cpu_replay
+                        and self.cache_config.kv_cache_size_tokens is not None
+                        and 2 * boundary > self.cache_config.kv_cache_size_tokens
+                    )
+                )
+                and owner.block_hashes[index] == request.block_hashes[index]
+            ):
+                return True
+        return False
+
+    def _wide_prefill_plan(self, cap: int, num_waiting: int, budget: int, drafts: int):
+        # Give disjoint arrivals their admission budget. A leader's waiting
+        # followers use no input budget until its prefix is available.
+        if (
+            not cap
+            or not self.running
+            or (len(self.running) == 1 and not num_waiting)
+            or (
+                num_waiting
+                and (
+                    len(self.running) != 1
+                    or self.kv_holding_waiting
+                    or self.async_kv_waiting
+                    or not all(
+                        self._waiting_for_shared_prefix(req, self.running)
+                        for req in self.waiting
+                    )
+                )
+            )
+            or self.policy != SchedulingPolicy.FCFS
+            or not self.adaptive_long_prefill_threshold
+            or any(
+                not req.is_prefill_chunk
+                or req.has_encoder_inputs
+                or req.num_output_placeholders
+                or self.current_step < req.next_decode_eligible_step
+                for req in self.running
+            )
+        ):
+            return None
+        if budget <= 0:
+            return None
+        selected = min(self.running, key=lambda req: req.num_computed_tokens)
+        if num_waiting:
+            # End exactly on the shareable page. On the following step the
+            # leader's final slice and its followers can all read the same
+            # live conv row before the decoder retires that row.
+            boundary = get_reusable_prefix_length(
+                selected.num_prompt_tokens,
+                self.num_hash_lookahead_tokens,
+                alignment_tokens=self.block_size,
+            )
+            remaining = boundary - selected.num_computed_tokens
+            return {
+                selected.request_id: min(budget, remaining) if remaining > 0 else budget
+            }
+        plan = {selected.request_id: budget}
+        # Finish nearby text prefills together so the earliest output is not
+        # interleaved with several large prompt chunks from the same wave.
+        remaining = {
+            r.request_id: r.num_prompt_tokens - r.num_computed_tokens
+            for r in self.running
+        }
+        targets = [r.num_prompt_tokens for r in self.running]
+        available = budget - drafts * len(self.running)
+        if (
+            available > 0
+            and not any(r.num_output_tokens for r in self.running)
+            and min(remaining.values()) > 0
+            and max(targets) - min(targets) <= budget
+            and max(remaining.values()) <= 2 * budget
+        ):
+            if sum(remaining.values()) <= available:
+                plan = remaining
+            else:
+                chunks = {}
+                for r in sorted(
+                    self.running,
+                    key=lambda req: remaining[req.request_id],
+                    reverse=True,
+                ):
+                    # Preserve a nonempty final slice compatible with the
+                    # current drafter. End the earlier wide chunk at a page
+                    # boundary when the lookahead permits it.
+                    tail = (r.num_prompt_tokens - 1) % self.block_size + 1
+                    tail = max(tail, self.num_prefill_lookahead)
+                    n = min(available, remaining[r.request_id] - tail)
+                    if n > 0:
+                        chunks[r.request_id] = n
+                        available -= n
+                    if available == 0:
+                        break
+                if chunks:
+                    plan = chunks
+        state = tuple(
+            (r.request_id, r.num_computed_tokens)
+            for r in self.running
+            if r.request_id in plan
+        )
+        if self._last_wide_prefill == state:
+            # No progress on the preceding attempt. Retry with the original
+            # scheduler, including the other requests, next-block alignment
+            # and preemption handling.
+            self._last_wide_prefill = None
+            return None
+        self._last_wide_prefill = state
+        return plan
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -865,6 +1018,13 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        wide_prefill_plan = self._wide_prefill_plan(
+            long_prefill_token_threshold,
+            num_waiting,
+            min(token_budget, input_budget),
+            draft_slots,
+        )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -902,7 +1062,13 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < long_prefill_token_threshold < num_new_tokens:
+            if wide_prefill_plan is not None:
+                limit = wide_prefill_plan.get(request.request_id)
+                if limit is None:
+                    req_index += 1
+                    continue
+                num_new_tokens = min(num_new_tokens, limit)
+            elif 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
@@ -1184,6 +1350,36 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if self._waiting_for_shared_prefix(
+                    request,
+                    itertools.chain(
+                        self.running, step_started_kv_loads, step_skipped_kv_holding
+                    ),
+                ):
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    self._capacity_wait is not None
+                    and self._capacity_wait[0] is request
+                ):
+                    _, free_at_failure, holders = self._capacity_wait
+                    if (
+                        holders == tuple(r.request_id for r in self.running)
+                        and all(
+                            pool.get_num_free_blocks() <= count
+                            for pool, count in zip(
+                                self.kv_cache_manager.block_pools,
+                                free_at_failure,
+                                strict=True,
+                            )
+                        )
+                        and not self.finished_recving_kv_req_ids
+                        and not self.kv_holding_waiting
+                    ):
+                        break
+                    self._capacity_wait = None
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1597,6 +1793,26 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    # A capacity miss behind a stable decode batch cannot make
+                    # progress until memory returns or an external load lands.
+                    if (
+                        self.running
+                        and not self._inflight_prefills
+                        and not self._parked_reservations
+                        and not self.kv_holding_waiting
+                        and not step_started_kv_loads
+                        and load_kv_async
+                        and not request.has_encoder_inputs
+                        and all(not r.is_prefill_chunk for r in self.running)
+                    ):
+                        self._capacity_wait = (
+                            request,
+                            tuple(
+                                pool.get_num_free_blocks()
+                                for pool in self.kv_cache_manager.block_pools
+                            ),
+                            tuple(r.request_id for r in self.running),
+                        )
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
@@ -3377,6 +3593,8 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        if self._capacity_wait is not None and self._capacity_wait[0] is request:
+            self._capacity_wait = None
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

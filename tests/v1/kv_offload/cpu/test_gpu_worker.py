@@ -409,6 +409,7 @@ def _bare_handler(gpu_to_cpu: bool = True):
         gpu_worker.SingleDirectionOffloadingHandler
     )
     handler.gpu_to_cpu = gpu_to_cpu
+    handler._borrow_model_stream = False
     handler._transfers = gpu_worker.deque()
     handler._transfer_events = {}
     handler._stream_pool = []
@@ -1201,3 +1202,95 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         gpu_worker._clear_pending_device_error()
         worker.shutdown()
+
+
+@pytest.mark.parametrize("gpu_to_cpu", [False, True])
+def test_xpu_offload_uses_current_stream_and_waits_for_other_stream(
+    monkeypatch, gpu_to_cpu
+):
+    platform = MagicMock()
+    first, second = MagicMock(), MagicMock()
+    platform.is_xpu.return_value = True
+    platform.current_stream.side_effect = [first, first, second]
+    platform.stream.return_value = contextlib.nullcontext()
+    monkeypatch.setattr(gpu_worker, "current_platform", platform)
+    monkeypatch.setattr(gpu_worker, "PIN_MEMORY", False)
+    events = [MagicMock() for _ in range(6)]
+    monkeypatch.setattr(torch, "Event", MagicMock(side_effect=events))
+    handler = gpu_worker.SingleDirectionOffloadingHandler(
+        [torch.zeros(1, 4, dtype=torch.int8)],
+        1,
+        [[CanonicalKVCacheRef(0, 4)]],
+        gpu_to_cpu=gpu_to_cpu,
+    )
+    handler._swap_blocks_batch = MagicMock()
+    ptrs = DevicePointers(
+        np.array([1], dtype=np.uint64), np.array([4], dtype=np.uint64), (1,), (1,), (0,)
+    )
+    for job_id in (1, 2, 3):
+        assert handler.transfer_async(job_id, ptrs, CPULoadStoreSpec([0]))
+    first.wait_event.assert_not_called()
+    second.wait_event.assert_called_once_with(events[3])
+    first.wait_stream.assert_not_called()
+    second.wait_stream.assert_not_called()
+    platform.Stream.assert_not_called()
+    assert [r.job_id for r in handler.get_finished()] == [1, 2, 3]
+    assert not handler._stream_pool
+    assert len(handler._event_pool) == 6
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_xpu_host_region_preserves_replicated_layout(monkeypatch, replicated):
+    from vllm.v1.kv_offload.cpu import spec
+
+    platform = MagicMock()
+    platform.is_xpu.return_value = True
+    platform.is_cuda_alike.return_value = False
+    monkeypatch.setattr(spec, "current_platform", platform)
+    cpu_spec = object.__new__(spec.CPUOffloadingSpec)
+    cpu_spec.config = MagicMock(replicated_layout=replicated)
+    assert cpu_spec._uses_shared_region() is replicated
+
+
+@pytest.mark.parametrize(
+    "pinned,num_rows,primed", [(True, 2, True), (True, 0, False), (False, 2, False)]
+)
+def test_private_xpu_host_arena_primed_at_setup(monkeypatch, pinned, num_rows, primed):
+    # Emulate XPU storage with CPU tensors to observe both ordered copies.
+    zeros = torch.zeros
+    copies = []
+    stream = MagicMock()
+    device = torch.device("xpu", 0)
+    fake_device_tensor = MagicMock(is_xpu=True, device=device)
+    caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(fake_device_tensor, size) for size in (8, 16)],
+        group_data_refs=[[CanonicalKVCacheRef(0, 8), CanonicalKVCacheRef(1, 16)]],
+    )
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        kwargs["device"] = "cpu"
+        return zeros(*args, **kwargs)
+
+    copy_ = torch.Tensor.copy_
+
+    def record_copy(dst, src, **kwargs):
+        copies.append(
+            (dst.data_ptr(), src.data_ptr(), dst.numel(), kwargs.get("non_blocking"))
+        )
+        return copy_(dst, src, **kwargs)
+
+    monkeypatch.setattr(gpu_worker, "PIN_MEMORY", pinned)
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
+    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
+    monkeypatch.setattr(torch.xpu, "current_stream", lambda d: stream)
+    CPUOffloadingWorker(caches, blocks_per_chunk=1, num_cpu_chunks=num_rows)
+    if primed:
+        assert [c[2] for c in copies] == [8, 8, 16, 16]
+        assert all(c[3] for c in copies)
+        for outbound, inbound in zip(copies[::2], copies[1::2], strict=True):
+            assert outbound[:2] == inbound[:2][::-1]
+        stream.synchronize.assert_called_once_with()
+    else:
+        assert not copies
+        stream.synchronize.assert_not_called()

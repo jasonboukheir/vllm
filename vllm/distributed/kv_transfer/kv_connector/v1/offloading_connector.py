@@ -61,8 +61,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         config = getattr(self, "_kv_transfer_config", None)
         extra = config.kv_connector_extra_config if config is not None else {}
         if extra.get("gpu_cache_policy") == "active_only":
-            if extra.get("spec_name") != "IndependentCPUOffloadingSpec":
-                raise ValueError("active_only requires IndependentCPUOffloadingSpec")
+            if extra.get("spec_name", "CPUOffloadingSpec") not in (
+                "CPUOffloadingSpec",
+                "IndependentCPUOffloadingSpec",
+            ):
+                raise ValueError("active_only requires CPU offloading")
             for pool in kv_cache_manager.block_pools:
                 pool.retain_idle_cache = False
 
