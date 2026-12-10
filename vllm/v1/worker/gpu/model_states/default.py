@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -32,6 +33,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
+    req_generation: np.ndarray | None = None
 
     def __init__(
         self,
@@ -42,6 +44,11 @@ class DefaultModelState(ModelState):
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
 
+        if (
+            device.type == "xpu"
+            and self.model_config.hf_config.model_type == "inkling2_loop"
+        ):
+            self.req_generation = np.zeros(self.max_num_reqs, dtype=np.int64)
         self.prompt_embeds_state: PromptEmbedsState | None = None
         if self.model_config.enable_prompt_embeds:
             self.prompt_embeds_state = PromptEmbedsState(
@@ -83,6 +90,8 @@ class DefaultModelState(ModelState):
             self.mm_prefix_ranges = {}
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.req_generation is not None:
+            self.req_generation[req_index] += 1
         if self.mm_prefix_ranges is not None:
             hf_text_config = self.model_config.hf_text_config
             self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
@@ -288,6 +297,11 @@ class DefaultModelState(ModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
             kvarn_host=input_batch.kvarn_host,
+            req_generation=(
+                self.req_generation[input_batch.idx_mapping_np]
+                if self.req_generation is not None
+                else None
+            ),
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
