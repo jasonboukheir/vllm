@@ -517,7 +517,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (
                 current_platform.is_rocm()
                 or current_platform.is_cpu()
-                or (current_platform.is_cuda() and self.speculative_config is not None)
+                or (
+                    (current_platform.is_cuda() or current_platform.is_xpu())
+                    and self.speculative_config is not None
+                )
             ):
                 from vllm.v1.sample.ops.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
