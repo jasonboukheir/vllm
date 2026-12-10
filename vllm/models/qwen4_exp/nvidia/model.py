@@ -82,9 +82,9 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -868,10 +868,19 @@ class Qwen4ExpForCausalLM(
         )
         self.lm_head: ParallelLMHead | PPMissingLayer
         if get_pp_group().is_last_rank:
+            head_quant_config = self.quant_config
+            if current_platform.is_xpu():
+                from vllm.models.qwen4_exp.xpu.quantization import (
+                    use_dflash2_w8a16,
+                    w8a16_target,
+                )
+
+                if use_dflash2_w8a16(vllm_config):
+                    head_quant_config = w8a16_target(maybe_prefix(prefix, "lm_head"))
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
-                quant_config=self.quant_config,
+                quant_config=head_quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         else:
