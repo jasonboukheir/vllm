@@ -144,7 +144,11 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
-
+        self._boundary_tracking_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if manager.tracks_reachable_boundaries
+        )
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
         # 0 = keep only the latest replay boundary; None = dense;
@@ -260,6 +264,20 @@ class KVCacheCoordinator(ABC):
             pool_id = self.kv_cache_config.pool_id_for_group(i)
             num_blocks_to_allocate[pool_id] += required
         return tuple(num_blocks_to_allocate)
+
+    def set_reachable_boundaries(self, request: Request) -> None:
+        """Tell managers which positions `cache_blocks` can keep for `request`."""
+        if not self._boundary_tracking_managers:
+            return
+        boundaries = (
+            *replay_boundaries(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pools[0].num_hash_lookahead_tokens,
+            ),
+            request.shared_prefix_boundary,
+        )
+        for manager in self._boundary_tracking_managers:
+            manager.set_reachable_boundaries(request.request_id, boundaries)
 
     def allocate_new_computed_blocks(
         self,

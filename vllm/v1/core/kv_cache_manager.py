@@ -549,6 +549,8 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
+        self.coordinator.set_reachable_boundaries(request)
+
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -661,8 +663,11 @@ class KVCacheManager:
         elif not reserved_blocks:
             reserved_blocks = (0,) * len(self.block_pools)
         for required, watermark, pool, reserved in zip(
-            num_blocks_to_allocate, watermark_blocks_by_pool, self.block_pools,
-            reserved_blocks, strict=True,
+            num_blocks_to_allocate,
+            watermark_blocks_by_pool,
+            self.block_pools,
+            reserved_blocks,
+            strict=True,
         ):
             available = pool.get_num_free_blocks() - reserved - watermark
             deficit = max(required - available, full_sequence_shortfall)

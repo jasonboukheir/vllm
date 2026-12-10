@@ -1148,6 +1148,15 @@ def generate_lookahead_block_hash_extra_keys(
     return extra_keys, mm_idx
 
 
+def num_reserved_blocks(groups: Iterable[KVCacheGroup]) -> int:
+    """A pool reserves its null block and a discard page for write-only conv rows."""
+    from vllm.v1.core.single_type_kv_cache_manager import ShortConvStateManager
+
+    return 1 + any(
+        issubclass(group.manager_cls, ShortConvStateManager) for group in groups
+    )
+
+
 def get_max_concurrency_for_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> float:
@@ -1166,7 +1175,12 @@ def get_max_concurrency_for_kv_cache_config(
             for group in kv_cache_config.kv_cache_groups
         ]
         return min(
-            (pool.num_blocks - 1)
+            (
+                pool.num_blocks
+                - num_reserved_blocks(
+                    kv_cache_config.kv_cache_groups[i] for i in pool.group_ids
+                )
+            )
             / sum(blocks_per_request[group_id] for group_id in pool.group_ids)
             for pool in kv_cache_config.kv_cache_pools
         )
@@ -1178,7 +1192,13 @@ def get_max_concurrency_for_kv_cache_config(
             host_blocks_per_request += required
         else:
             num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+    reserved = num_reserved_blocks(
+        group for group in kv_cache_config.kv_cache_groups if not group.host_resident
+    )
+    # Preserve the release estimate for existing managers. Sparse conv incurs
+    # both real reservations and must advertise only its usable pages.
+    usable = kv_cache_config.num_blocks - (reserved if reserved > 1 else 0)
+    limits = [usable / num_blocks_per_request]
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(
@@ -1257,10 +1277,11 @@ def update_kv_cache_capacity(
             }
             assert len(pool_tensor_sizes) <= 1
             allocated_bytes = next(iter(pool_tensor_sizes), 0)
-            pool_concurrency = (pool.num_blocks - 1) / request_blocks
+            reserved = num_reserved_blocks(groups)
+            pool_concurrency = (pool.num_blocks - reserved) / request_blocks
             logger.info_once(
                 "KV cache pool %d: groups=%s, types=%s, layers=%d, "
-                "physical_blocks=%s, null_blocks=1, usable_blocks=%s, "
+                "physical_blocks=%s, reserved_blocks=%d, usable_blocks=%s, "
                 "block_sizes=%s, page_sizes=%s bytes, "
                 "allocated=%s bytes, max_request_blocks=%s, concurrency=%.2fx%s",
                 pool_id,
@@ -1268,7 +1289,8 @@ def update_kv_cache_capacity(
                 tuple(group.manager_cls.__name__ for group in groups),
                 sum(len(group.layer_names) for group in groups),
                 f"{pool.num_blocks:,}",
-                f"{pool.num_blocks - 1:,}",
+                reserved,
+                f"{pool.num_blocks - reserved:,}",
                 tuple(group.block_size for group in groups),
                 tuple(group.page_size_bytes for group in groups),
                 f"{allocated_bytes:,}",

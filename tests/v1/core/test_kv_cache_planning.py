@@ -56,6 +56,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     HiSparseResidentManager,
     MambaManager,
+    ShortConvStateManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
@@ -762,7 +763,9 @@ def test_project_kv_cache_groups_to_worker():
     layer_b = new_kv_cache_layer(num_kv_heads=4)
 
     global_groups = [
-        new_kv_cache_group(["layer1", "layer2", "layer3"], layer_a, enable_kv_transfer=False),
+        new_kv_cache_group(
+            ["layer1", "layer2", "layer3"], layer_a, enable_kv_transfer=False
+        ),
     ]
     worker_spec = {"layer1": layer_a, "layer2": layer_a}
     projected = kv_cache_planning._project_kv_cache_groups_to_worker(
@@ -2254,6 +2257,68 @@ def test_kv_cache_reserves_null_block_for_max_model_len(use_override):
     assert configs[0].num_blocks == 33
 
 
+def test_short_conv_cache_reserves_the_discard_block():
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    config.cache_config.kv_cache_layout = "LBHNC"
+    spec = new_kv_cache_spec(block_size=16)
+    layers = {
+        "attn": full_layer(spec),
+        "conv": ShortConvStateManager.layer_config(
+            spec, sliding_window=4, max_in_flight_steps=2
+        ),
+    }
+    # 32 full-attention blocks, 9 conv blocks and two reserved IDs.
+    page = spec.page_size_bytes
+    with pytest.raises(ValueError, match="max seq len"):
+        get_kv_cache_configs(config, [layers], [42 * page])
+    caches = get_kv_cache_configs(config, [layers], [43 * page])
+    with pytest.raises(ValueError, match="max seq len"):
+        kv_cache_planning.shrink_kv_cache_configs(config, caches, 42)
+
+    config.model_config.original_max_model_len = -1
+    caches = get_kv_cache_configs(config, [layers], [43 * page])
+    assert config.model_config.max_model_len == 512
+    scheduler_cache = generate_scheduler_kv_cache_config(caches)
+    kv_cache_planning.finalize_extensible_kv_cache(
+        config, caches, scheduler_cache, [CompilationTimes(0.0, 0.0, num_kv_blocks=42)]
+    )
+    assert config.model_config.max_model_len == 496
+
+
+def test_short_conv_independent_pools_reserve_discard_only_for_conv():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    config.cache_config.cache_dtype = "kvarn_k4v4_g128"
+    config.cache_config.kv_cache_layout = "LBHNC"
+    config.cache_config.enable_prefix_caching = False
+    config.scheduler_config.max_num_seqs = 2
+    spec = new_kv_cache_spec(block_size=16)
+    groups = [
+        new_kv_cache_group(["attn"], spec),
+        new_kv_cache_group(["mamba"], new_mamba_layer(block_size=512)),
+        new_kv_cache_group(
+            ["conv"],
+            ShortConvStateManager.layer_config(
+                spec, sliding_window=4, max_in_flight_steps=2
+            ),
+        ),
+    ]
+    assert kv_cache_planning._uses_independent_kvarn_pools(config, groups)
+    reserved = [1, 1, 2]
+    assert kv_cache_planning._independent_reserved_page_bytes(config, groups) == sum(
+        count * group.page_size_bytes for count, group in zip(reserved, groups)
+    )
+    counts = [
+        2 * group.max_allocated_blocks_per_request(config) + count
+        for count, group in zip(reserved, groups)
+    ]
+    memory = sum(count * group.page_size_bytes for count, group in zip(counts, groups))
+    cache = kv_cache_planning._get_independent_kv_cache_config(config, groups, memory)
+    assert [cache.num_blocks_for_group(i) for i in range(len(groups))] == counts
+    assert get_kv_cache_capacity(config, cache) == (1024, 2.0)
+
+
 def test_auto_fit_max_model_len_reserves_null_block():
     """Auto-fit (max_model_len=-1) must size max_model_len against usable
     blocks, not the total pool. With memory for exactly 64 blocks, one is the
@@ -2963,16 +3028,13 @@ def test_kvarn_hybrid_config_sizes_independent_pools_by_token_capacity(
     )
 
     blocks_per_request = [
-        group.max_allocated_blocks_per_request(vllm_config)
-        for group in groups
+        group.max_allocated_blocks_per_request(vllm_config) for group in groups
     ]
     bytes_per_request = sum(
         group.page_size_bytes * blocks
         for group, blocks in zip(groups, blocks_per_request)
     )
-    null_bytes = sum(
-        group.page_size_bytes for group in groups
-    )
+    null_bytes = sum(group.page_size_bytes for group in groups)
 
     config = kv_cache_planning._get_independent_kv_cache_config(
         vllm_config,
@@ -3027,7 +3089,9 @@ def test_kvarn_estimated_context_fits_concurrent_recurrent_reservation(
     )
     groups = [
         new_kv_cache_group(["full"], attention),
-        new_kv_cache_group(["mamba"], mamba_layer(mamba, enable_prefix_caching=cache_mode == "align")),
+        new_kv_cache_group(
+            ["mamba"], mamba_layer(mamba, enable_prefix_caching=cache_mode == "align")
+        ),
     ]
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
