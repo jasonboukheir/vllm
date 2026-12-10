@@ -7672,3 +7672,30 @@ def test_short_conv_state_load_backs_the_rows_before_its_hit():
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
+
+
+def test_short_conv_active_only_retains_live_boundary_rows_until_last_release():
+    manager = _short_conv_kv_cache_manager()
+    conv = manager.coordinator.single_type_managers[1]
+    pool = conv.block_pool
+    pool.retain_idle_cache = False
+    free_before = pool.get_num_free_blocks()
+    request = make_request("owner", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(request)
+    blocks = _prefill_in_chunks(manager, request, (64, 36), computed_blocks)
+    row = blocks[23]
+    conv._remove_blocks_in_range(request.request_id, 0, 24)
+    assert blocks[23].is_null
+    assert pool.get_cached_block(request.block_hashes[23], [1]) == [row]
+    assert row.ref_cnt == 1
+    conv._remove_blocks_in_range(request.request_id, 0, 24)
+    assert row.ref_cnt == 1
+    follower = make_request("follower", list(range(100)), 4, sha256)
+    hit_blocks, hit_tokens, _ = manager.get_computed_blocks(follower)
+    assert hit_tokens == 96
+    assert manager.allocate_slots(follower, 4, hit_tokens, hit_blocks) is not None
+    manager.free(request)
+    assert pool.get_cached_block(request.block_hashes[23], [1]) == [row]
+    manager.free(follower)
+    assert pool.get_cached_block(request.block_hashes[23], [1]) is None
+    assert pool.get_num_free_blocks() == free_before

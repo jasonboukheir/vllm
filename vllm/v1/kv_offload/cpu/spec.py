@@ -251,7 +251,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         per-rank tensor); replicated-layout dedup is gated on this being True."""
         return (
             current_platform.is_cuda_alike() and not current_platform.is_rocm()
-        ) or current_platform.is_xpu()
+        ) or (current_platform.is_xpu() and self.config.replicated_layout)
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:

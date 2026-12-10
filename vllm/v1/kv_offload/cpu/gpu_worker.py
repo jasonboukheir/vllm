@@ -318,8 +318,7 @@ def _new_descriptor_buffers(
 class SingleDirectionOffloadingHandler:
     """Handles transfers for a single direction, either CPU->GPU or GPU->CPU.
     Transfers are guaranteed to be executed in order of their submission.
-    Each transfer uses a unique CUDA stream, and its stream will start
-    executing only after the streams of previous transfers have finished.
+    XPU borrows the current model stream. Other backends reuse private streams.
     """
 
     def __init__(
@@ -354,6 +353,7 @@ class SingleDirectionOffloadingHandler:
 
         self.cpu_tensors = cpu_tensors
         self.gpu_to_cpu: bool = gpu_to_cpu
+        self._borrow_model_stream = current_platform.is_xpu()
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
             layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
@@ -620,9 +620,15 @@ class SingleDirectionOffloadingHandler:
         dst = dst[:op_idx]
         sizes = sizes[:op_idx]
 
-        stream = (
-            self._stream_pool.pop() if self._stream_pool else current_platform.Stream()
-        )
+        compute = current_platform.current_stream()
+        if self._borrow_model_stream:
+            stream = compute
+        else:
+            stream = (
+                self._stream_pool.pop()
+                if self._stream_pool
+                else current_platform.Stream()
+            )
         start_event = (
             self._event_pool.pop()
             if self._event_pool
@@ -640,12 +646,14 @@ class SingleDirectionOffloadingHandler:
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_stream(current_platform.current_stream())
+        if not self._borrow_model_stream:
+            stream.wait_stream(compute)
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
             # assure job will start only after the previous one completes
-            stream.wait_event(last_event)
+            if not self._borrow_model_stream or stream != last_transfer.stream:
+                stream.wait_event(last_event)
         # CPU->GPU reads from host memory, which is never written
         # by a concurrent GPU stream, so CU_MEMCPY_SRC_ACCESS_ORDER_ANY is
         # safe and lets the driver pipeline source reads. GPU->CPU reads
@@ -744,7 +752,8 @@ class SingleDirectionOffloadingHandler:
                     transfer_time=transfer_time,
                 )
             )
-            self._stream_pool.append(transfer.stream)
+            if not self._borrow_model_stream:
+                self._stream_pool.append(transfer.stream)
             self._event_pool.append(transfer.end_event)
             self._event_pool.append(transfer.start_event)
             self._buffer_pool.append(
@@ -896,6 +905,25 @@ class CPUOffloadingWorker(OffloadingWorker):
                 )
 
             cpu_tensors.append(cpu_tensor)
+
+        # Prime the private XPU arena before the first request uses its pages.
+        if (
+            mmap_region is None
+            and pin_memory
+            and num_cpu_chunks
+            and cpu_tensors
+            and kv_caches.tensors[0].tensor.is_xpu
+        ):
+            device = kv_caches.tensors[0].tensor.device
+            scratch = torch.zeros(
+                max(t.shape[1] for t in cpu_tensors), device=device, dtype=torch.int8
+            )
+            for tensor in cpu_tensors:
+                row = tensor[0]
+                chunk = scratch[: row.numel()]
+                row.copy_(chunk, non_blocking=True)
+                chunk.copy_(row, non_blocking=True)
+            torch.xpu.current_stream(device).synchronize()
 
         make_handler = functools.partial(
             SingleDirectionOffloadingHandler,
