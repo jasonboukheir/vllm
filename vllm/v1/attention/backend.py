@@ -482,6 +482,12 @@ class CommonAttentionMetadata:
     table. Rows of one request are adjacent, so equal neighbours are PCP
     chunks sharing one KV context."""
 
+    req_generation: np.ndarray | None = None
+    """CPU int64 generation of each req_idx slot. Changes on every admission,
+    including preemption or streaming re-add with the same request ID. Ordinary
+    updates and speculative rollbacks keep the generation. Zero before admission.
+    """
+
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
     """PrefixLM bidirectional ranges for multimodal tokens. Maps
     request index to list of (start, end) token position ranges
@@ -576,6 +582,7 @@ class CommonAttentionMetadata:
             seq_lens_cpu_exact=maybe_slice_reqs(self.seq_lens_cpu_exact),
             kvarn_page_lens_cpu=maybe_slice_reqs(self.kvarn_page_lens_cpu),
             rows_with_slots_cpu=maybe_slice_reqs(self.rows_with_slots_cpu),
+            req_generation=maybe_slice_reqs(self.req_generation),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
         )
 
