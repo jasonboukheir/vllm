@@ -5,7 +5,7 @@ import multiprocessing as mp
 import os
 import tempfile
 from multiprocessing.queues import Queue
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -210,3 +210,49 @@ def test_init_distributed_is_called_before_memory_snapshot():
 
     # Clean up
     os.unlink(distributed_init_method.replace("file://", ""))
+
+
+@pytest.mark.parametrize("extensible", [True, False])
+def test_xpu_snapshot_for_extensible_cache(monkeypatch, extensible):
+    """Post-warmup sizing compares actual free bytes on this worker's device."""
+    from vllm.v1.worker import xpu_worker
+
+    worker = Mock(
+        local_rank=0,
+        rank=0,
+        parallel_config=Mock(
+            distributed_executor_backend="external_launcher",
+            assigned_physical_gpu_ids=None,
+            world_size=1,
+        ),
+        device_config=Mock(device=torch.device("xpu")),
+        cache_config=Mock(enable_extensible_kv_cache=extensible),
+    )
+    platform = Mock()
+    platform.logical_device_id_to_visible_device_id.return_value = 1
+    platform.free_device_memory.return_value = 23 << 30
+    monkeypatch.setattr(xpu_worker, "current_platform", platform)
+    monkeypatch.setattr(
+        torch.xpu, "get_device_properties", lambda i: Mock(total_memory=32 << 30)
+    )
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", Mock())
+    monkeypatch.setattr(torch.accelerator, "empty_cache", Mock())
+    for fn in (
+        "init_worker_distributed_environment",
+        "set_random_seed",
+        "freeze_gc_heap",
+    ):
+        monkeypatch.setattr(xpu_worker, fn, Mock())
+    monkeypatch.setattr(xpu_worker, "MemorySnapshot", Mock())
+    monkeypatch.setattr(xpu_worker, "request_memory", Mock(return_value=30 << 30))
+    with patch.dict(os.environ):
+        xpu_worker.XPUWorker.init_device(worker)
+
+    assert worker.init_gpu_memory == 32 << 30
+    assert worker.requested_memory == 30 << 30
+    if extensible:
+        platform.free_device_memory.assert_called_once_with(torch.device("xpu", 1))
+        assert worker.init_free_memory == 23 << 30
+    else:
+        platform.free_device_memory.assert_not_called()

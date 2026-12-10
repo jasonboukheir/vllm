@@ -9,6 +9,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -820,6 +821,32 @@ def measure_kv_cache_bytes(
     return max(available, 0)
 
 
+def _b70_vram_residency() -> int | None:
+    """Read total physical VRAM across Xe memory regions on a single B70."""
+    try:
+        devices = [
+            card.joinpath("device").resolve()
+            for card in Path("/sys/class/drm").glob("card[0-9]*")
+            if card.name[4:].isdigit()
+            and (card / "device/driver").resolve().name == "xe"
+            and (card / "device/device").read_text().strip().lower() == "0xe223"
+        ]
+        if len(devices) != 1:
+            return None
+        prefix = f"drm/{devices[0].name}/vram"
+        regions = [
+            int(used)
+            for name, used in (
+                row.split()
+                for row in Path("/sys/fs/cgroup/dmem.current").read_text().splitlines()
+            )
+            if name.startswith(prefix)
+        ]
+    except (OSError, ValueError):
+        return None
+    return sum(regions) if regions else None
+
+
 def measure_kv_cache_blocks(
     kv_cache: ExtensibleKVCache,
     vllm_config: "VllmConfig",
@@ -848,7 +875,56 @@ def measure_kv_cache_blocks(
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
     )
+    resident = None
+    is_b70 = (
+        device.type == "xpu"
+        and torch.xpu.get_device_properties(device).device_id == 0xE223
+    )
+    if (
+        is_b70
+        and vllm_config.model_config.architecture == "Qwen4MoeForConditionalGeneration"
+        and vllm_config.num_speculative_tokens
+    ):
+        resident = _b70_vram_residency()
+    if resident is not None or (
+        is_b70 and vllm_config.model_config.hf_config.model_type == "inkling2_loop"
+    ):
+        measured.update(
+            margin_floor_bytes=KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            margin_fraction=0.25,
+        )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    if resident is not None:
+        inactive = max(
+            0, torch.xpu.memory_reserved(device) - torch.xpu.memory_allocated(device)
+        )
+        # Warmup leaves reusable inactive bytes. Vision can still acquire a
+        # separate 512 MiB physical segment, measured on the first live image
+        # after graph capture. Reserve it even if cached slices are available.
+        growth = kv_cache.torch_reserve_growth_bytes
+        additional = max(
+            min(512 << 20, growth),
+            max(transient_peak, growth) - inactive,
+        )
+        # Keep the accounting margin and a separate 256 MiB vision reserve.
+        ceiling = 29 * (1 << 30) - ((128 + 256) << 20)
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and transfer.kv_connector == "OffloadingConnector":
+            # The live CPU transfer path and vision tower share Xe memory.
+            # Account for their observed overlap beyond the vision-only peak.
+            # Measurement on a 64-image request retains a 262K GPU context.
+            ceiling -= 96 << 20
+        available = max(
+            0, min(available, kv_cache.physical_bytes + ceiling - resident - additional)
+        )
+        logger.info(
+            "B70 resident %d bytes, inactive %d bytes,"
+            " additional transient %d bytes, KV budget %d bytes",
+            resident,
+            inactive,
+            additional,
+            available,
+        )
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some
