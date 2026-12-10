@@ -33,11 +33,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -82,6 +84,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -197,9 +200,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         if self.defer_shared_add:
             assert self.shared_expert is not None
             self._shared_stream = (
-                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+                None if current_platform.is_xpu() or envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
             )
-            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+            if self._shared_stream is not None:
+                self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
@@ -375,6 +379,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        capture: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -388,6 +393,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 )
                 prev_block_output = prev_injection = None
 
+            if capture is not None:
+                # A tap observes the previous layer before the next PLE addition.
+                feature = attn_hc.mix(hidden_states)[1]
+                if self.use_hc_sequence_parallel:
+                    feature = sp_all_gather(feature)[: positions.shape[-1]]
+                capture.append(feature)
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
             hidden_states = self.ple(
@@ -408,6 +419,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        if capture is not None and self.ple is None:
+            # The next attention's learned HC contraction is the trained feature.
+            capture.append(block_input)
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -491,7 +505,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -597,7 +611,7 @@ class Qwen4ExpModel(nn.Module):
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
             return
         # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
-        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        device = next((p.device for p in self.parameters() if p.device.type in ("cuda", "xpu")), None)
         if device is None:
             return
         for buffer in buffers:
@@ -633,7 +647,7 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -661,6 +675,7 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        aux_hidden_states: list[torch.Tensor] = []
         block_output = None
         injection = None
         last_layer = None
@@ -686,6 +701,9 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
+                capture=(
+                    aux_hidden_states if layer_idx in self.aux_hidden_state_layers else None
+                ),
                 positions=positions,
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
@@ -757,6 +775,8 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -805,6 +825,7 @@ class Qwen4ExpModel(nn.Module):
 
 class Qwen4ExpForCausalLM(
     nn.Module,
+    SupportsEagle3,
     HasInnerState,
     SupportsHCSP,
     SupportsLoRA,
@@ -885,7 +906,7 @@ class Qwen4ExpForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
         return self.model(
@@ -1223,7 +1244,7 @@ class Qwen4ExpForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             inputs_embeds = None
         if inputs_embeds is not None and get_pp_group().is_first_rank:

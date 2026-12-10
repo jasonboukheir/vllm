@@ -54,7 +54,6 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
-from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -914,6 +913,8 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             )
         num_bytes = num_embeddings * embedding_dim * dtype.itemsize
         try:
+            from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+
             table, _, backing = DPSharedEngramStorage.share_shm_file(
                 num_bytes, self._shared_group
             )

@@ -1630,14 +1630,18 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
             )
         spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.method not in {
-            "mtp",
-            "ngram",
-            "ngram_gpu",
-        }:
+        if spec_config is None:
+            return
+        if (
+            current_platform.is_xpu()
+            and spec_config.method == "dflash"
+            and spec_config.draft_model_config is not None
+            and "DFlash2DraftModel" in spec_config.draft_model_config.architectures
+        ):
+            return
+        if spec_config.method not in {"mtp", "ngram", "ngram_gpu"}:
             raise NotImplementedError(
-                "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                f"Unsupported Qwen4Exp speculative method {spec_config.method!r}"
             )
 
 

@@ -51,6 +51,9 @@ class EncoderRunner:
         self.encoder_cache = encoder_cache
         self.dtype = dtype
         self.device = device
+        self.single_image_encoder = device.type == "xpu" and getattr(
+            getattr(model, "config", None), "model_type", None
+        ) in ("qwen4_exp", "qwen4_moe")
         self.is_realtime = supports_realtime(model)
         self.cudagraph_manager = cudagraph_manager
         self.enable_timing = enable_timing
@@ -183,6 +186,26 @@ class EncoderRunner:
 
     @torch.inference_mode()
     def execute_mm_encoder(
+        self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
+    ) -> list[torch.Tensor]:
+        if self.single_image_encoder and any(
+            modality == "image" for modality, _ in mm_kwargs
+        ):
+            # Stage pixels on Xe only when this image is ready for the tower.
+            # Keep the final embeddings in request order for the language model.
+            outputs: list[torch.Tensor] = []
+            # Outstanding text and tower operations may still own a physical
+            # segment. Drain the queue before returning unused blocks to Xe.
+            torch.xpu.synchronize(self.device)
+            torch.xpu.empty_cache()
+            for item in mm_kwargs:
+                outputs.extend(self._encode_mm_items([item]))
+                torch.xpu.synchronize(self.device)
+                torch.xpu.empty_cache()
+            return outputs
+        return self._encode_mm_items(mm_kwargs)
+
+    def _encode_mm_items(
         self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
     ) -> list[torch.Tensor]:
         # Stable-sort items by modality so each modality is encoded in as few

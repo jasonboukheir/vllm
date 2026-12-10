@@ -556,6 +556,27 @@ def ple_conv(
     """Update state and write activated convolution into residual.
     A non-None outer_residual enables both fused residual additions.
     """
+    if inputs.device.type == "xpu" and token_indices is None:
+        conv = torch.empty_like(inputs)
+        torch.ops._xpu_C.qwen4_exp_ple_conv(
+            inputs,
+            conv,
+            conv_state,
+            conv_weights,
+            state_indices.contiguous(),
+            mode,
+            dilation,
+            query_start_loc,
+            num_accepted_tokens,
+            has_initial_states,
+            spec_query_len,
+            None,
+        )
+        if outer_residual is None:
+            residual.copy_(conv)
+        else:
+            residual.add_(conv).add_(outer_residual)
+        return
     BLOCK_C = 512
     kernel_spec_query_len = spec_query_len if mode == "spec" else 1
     T, C = inputs.shape

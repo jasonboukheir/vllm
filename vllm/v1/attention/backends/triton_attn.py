@@ -711,6 +711,40 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        if (
+            getattr(layer, "qwen4_xe2_draft", False)
+            and torch.ops._xpu_C.is_xe2_arch()
+            and query.is_xpu
+            and query.dtype == torch.bfloat16
+            and query.shape[1:] == (16, 128)
+            and key_cache.shape[2:] == (2, 128)
+            and (key_cache.size(1) == 8 or key_cache.size(1) % 16 == 0)
+            and max_seqlen_q <= 8
+            and attn_metadata.causal is True
+            and self.sliding_window == (2047, 0)
+            and self.logits_soft_cap == 0
+            and self._kv_quant_mode == KVQuantMode.NONE
+            and self.sinks is None
+            and self.alibi_slopes is None
+            and output_scale is None
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and self.chunk_lookback < 0
+        ):
+            logger.info_once("Using native Qwen4 Xe2 DFlash2 window attention")
+            torch.ops._xpu_C.qwen4_dflash2_window_attention(
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                cu_seqlens_q,
+                seqused_k,
+                block_table,
+                output[:num_actual_tokens],
+                self.scale,
+                16,
+            )
+            return output
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
