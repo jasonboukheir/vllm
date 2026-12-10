@@ -1228,6 +1228,44 @@ class Platform:
                 attn_block_size, backend_block_alignment
             )
 
+        if (
+            cls._enum == PlatformEnum.XPU
+            and model_config.architecture == "Qwen4MoeForConditionalGeneration"
+            and vllm_config.num_speculative_tokens
+            and packed_block_size is None
+            and cache_config.enable_prefix_caching
+        ):
+            # Keep the target's recurrent prefill checkpoint boundaries. The
+            # verifier needs a wider physical recurrent page for its snapshots.
+            # BLNHC groups address the padded pages by their physical stride.
+            from copy import copy
+
+            target_config = copy(vllm_config)
+            target_config.speculative_config = None
+            target_bytes = max(
+                s.page_size_bytes
+                for s in model_cls.get_mamba_specs_from_config(target_config)
+            )
+            target_block = kernel_block_alignment_size * cdiv(
+                target_bytes, kernel_block_alignment_size * attn_page_size_1_token
+            )
+            target_block = backend_block_alignment * cdiv(
+                target_block, backend_block_alignment
+            )
+            logical_block = max(cache_config.block_size, target_block)
+            if logical_block < attn_block_size:
+                physical_bytes = attn_block_size * attn_page_size_1_token
+                assert physical_bytes >= mamba_page_size
+                cache_config.block_size = cache_config.mamba_block_size = logical_block
+                cache_config.mamba_page_size_padded = physical_bytes
+                logger.info(
+                    "Using target checkpoint interval %d with %d-byte"
+                    " speculative state pages",
+                    logical_block,
+                    physical_bytes,
+                )
+                return
+
         if cache_config.block_size < attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(

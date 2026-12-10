@@ -688,6 +688,7 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm
+            and not self.cache_config.use_gdn_recoverssm
             and (self.use_flashinfer_replayssm or self.num_speculative_tokens > 0)
         )
 
@@ -3867,6 +3868,7 @@ class VllmConfig:
     def validate_mamba_cached_kernel(self) -> "VllmConfig":
         if not self.cache_config.use_replayssm:
             self.cache_config.use_kda_recoverssm = False
+            self.cache_config.use_gdn_recoverssm = False
             return self
 
         kda_architectures = (
@@ -3881,9 +3883,20 @@ class VllmConfig:
         self.cache_config.use_kda_recoverssm = (
             self.num_speculative_tokens > 0 and is_kda_model
         )
-        use_mamba_replayssm_spec = (
-            self.num_speculative_tokens > 0 and not self.cache_config.use_kda_recoverssm
+        # Qwen GDN (and Qwen4Exp PLE) RecoverSSM: the same verify-then-commit
+        # scheme as KDA, with its own kernels and flag.
+        is_gdn_model = (
+            self.model_config is not None
+            and current_platform.is_xpu()
+            and self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
         )
+        self.cache_config.use_gdn_recoverssm = (
+            self.num_speculative_tokens > 0 and is_gdn_model
+        )
+        recoverssm_on = (
+            self.cache_config.use_kda_recoverssm or self.cache_config.use_gdn_recoverssm
+        )
+        use_mamba_replayssm_spec = self.num_speculative_tokens > 0 and not recoverssm_on
 
         if self.model_config is not None and not self.model_config.supports_replayssm:
             raise ValueError(
@@ -3897,7 +3910,7 @@ class VllmConfig:
             raise ValueError(
                 "FlashInfer ReplaySSM requires --replayssm-buffer-len <= 16"
             )
-        if self.cache_config.use_kda_recoverssm:
+        if recoverssm_on:
             if self.mamba_config.enable_stochastic_rounding:
                 raise ValueError(
                     "RecoverSSM supports bfloat16/float32 "
@@ -3905,11 +3918,7 @@ class VllmConfig:
                     "rounding, which requires an explicit float16 cache"
                 )
             if self.parallel_config.pipeline_parallel_size > 1:
-                raise ValueError(
-                    "RecoverSSM currently requires pipeline_parallel_size=1"
-                )
-            if self.mamba_config.backend != MambaBackendEnum.TRITON:
-                raise ValueError("RecoverSSM requires --mamba-backend triton")
+                raise ValueError("RecoverSSM requires pipeline_parallel_size=1")
         elif self.mamba_config.backend not in (
             MambaBackendEnum.TRITON,
             MambaBackendEnum.FLASHINFER,
@@ -3960,8 +3969,18 @@ class VllmConfig:
             and self.kv_transfer_config.is_kv_transfer_instance
             # A KDA RecoverSSM request's state is its conv and SSM state in the
             # stock Mamba page (the verify records are kept outside the KV
-            # cache), so KV connectors transfer it as usual.
+            # cache), so KV connectors transfer it as usual. On Xe2 the local
+            # CPU offloader transfers committed GDN and PLE checkpoint pages.
+            # Speculative replay records are temporary request-slot data.
             and not self.cache_config.use_kda_recoverssm
+            and not (
+                self.cache_config.use_gdn_recoverssm
+                and self.kv_transfer_config.kv_connector == "OffloadingConnector"
+                and self.kv_transfer_config.kv_role == "kv_both"
+                and self.kv_transfer_config.kv_connector_extra_config.get("spec_name")
+                == "CPUOffloadingSpec"
+                and self.kv_transfer_config.kv_connector_module_path is None
+            )
         ):
             raise ValueError(
                 "--use-replayssm is incompatible with KV connectors "

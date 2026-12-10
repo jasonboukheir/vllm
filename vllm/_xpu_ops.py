@@ -263,7 +263,8 @@ def _gdn_attention_core_xpu_impl(
                 checkpoint.checkpoint_offsets[:num_non_spec], (0, max(num_pad_rows, 0))
             ),
             "checkpoint_state_indices": torch.nn.functional.pad(
-                checkpoint.state_indices[:num_non_spec].to(torch.int32), (0, max(num_pad_rows, 0))
+                checkpoint.state_indices[:num_non_spec].to(torch.int32),
+                (0, max(num_pad_rows, 0)),
             ),
         }
 
@@ -276,6 +277,70 @@ def _gdn_attention_core_xpu_impl(
         and non_spec_token_indx is None
         and spec_sequence_masks is None
     )
+
+    if getattr(self, "use_gdn_recoverssm", False) and num_spec_decodes:
+        assert spec_query_start_loc is not None
+        assert spec_state_indices_tensor is not None
+        assert spec_token_indx is not None
+        assert num_accepted_tokens is not None
+        n = num_spec_decodes
+        states = spec_state_indices_tensor[:, 0].contiguous()
+        width = self.num_spec + 1
+        slots = states[:, None].expand(n, width).contiguous()
+        loc = spec_query_start_loc.contiguous()
+        parts = torch.ops._xpu_C.causal_conv1d_spec(
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_k_dim,
+            self.head_v_dim,
+            self.kv_cache[0],
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            num_prefills,
+            num_decodes,
+            n,
+            loc,
+            spec_token_indx,
+            slots,
+            num_accepted_tokens,
+            num_actual_tokens,
+            self.tp_size,
+            not self.gqa_interleaved_layout,
+        )
+        # Replay the checkpoint's own kernel after sampling. A null destination
+        # leaves each provisional transition in registers during verification.
+        table = states.new_zeros((n, width + 1))
+        table[:, width] = states
+        source_column = torch.full_like(states, width + 1)
+        torch.ops._xpu_C.gated_delta_rule_spec(
+            core_attn_out,
+            *parts,
+            self.num_v_heads,
+            self.head_v_dim,
+            self.A_log,
+            self.dt_bias,
+            self.kv_cache[1],
+            0,
+            0,
+            n,
+            loc,
+            spec_token_indx,
+            table,
+            source_column,
+            num_actual_tokens,
+            self.tp_size,
+        )
+        for saved, part in zip(self.xe_replay_inputs, parts):
+            saved[: part.shape[0]].copy_(part)
+        if not (num_prefills or num_decodes):
+            return
+        num_spec_decodes = 0
+        spec_query_start_loc = spec_token_indx = spec_state_indices_tensor = None
+        num_accepted_tokens = None
 
     torch.ops._xpu_C.gdn_attention(
         core_attn_out,

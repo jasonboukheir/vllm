@@ -106,7 +106,10 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.bool, device=self.device
             )
         self.recoverssm = (
-            RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
+            RecoverSSMState()
+            if self.cache_config.use_kda_recoverssm
+            or self.cache_config.use_gdn_recoverssm
+            else None
         )
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
@@ -411,8 +414,9 @@ class MambaHybridModelState(DefaultModelState):
                     max(num_sampled, 1),
                 )
 
+        aligned_by_recovery = False
         if self.recoverssm is not None:
-            self.recoverssm.commit_step(
+            aligned_by_recovery = self.recoverssm.commit_step(
                 num_sampled,
                 idx_mapping,
                 state_indices=(
@@ -429,6 +433,7 @@ class MambaHybridModelState(DefaultModelState):
         # already holds the post-step advanced count.
         if (
             self.prefix_caching
+            and not aligned_by_recovery
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
         ):

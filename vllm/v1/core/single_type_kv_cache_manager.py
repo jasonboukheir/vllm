@@ -1564,6 +1564,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         if retention_interval is None or alignment_tokens is None:
             # Dense: only tails are ever backed, so this caches all of them.
             return None
+        if retention_interval > 0:
+            # CPU replay checks every group at a periodic checkpoint. Keep the
+            # materialized draft window there together with the target state.
+            return super().reachable_block_mask(
+                start_block, end_block, alignment_tokens, block_size, manager_config,
+                retention_interval, reachable_boundaries, dcp_world_size,
+                final_segment_end_block,
+            )
         # A hit at a boundary `b` for a request ending at `b + 1` reads the
         # blocks in `[b + 2 - sliding_window, b)`; a longer request reads
         # fewer. Any other position, segment boundaries included, needs drafter

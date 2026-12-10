@@ -337,12 +337,14 @@ class CacheConfig:
     Qwen4Exp): cache recent SSM inputs and skip the per-step full-state store,
     writing the checkpoint back only on flush. Triton and FlashInfer support
     Mamba prefix caching on and off. Mamba2 speculative decoding supports both
-    backends; Gated DeltaNet supports Triton standard decode only. Pipeline
-    parallelism is not supported. Flushes are most efficient when
-    mamba_block_size is a multiple of replayssm_buffer_len, but this is not
-    required."""
+    backends. Gated DeltaNet uses Triton for standard ReplaySSM decode.
+    On XPU Qwen4 MoE, speculative decode uses RecoverSSM for GDN and PLE
+    with pipeline_parallel_size=1. Flushes are most efficient when
+    mamba_block_size is a multiple of replayssm_buffer_len."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
+    use_gdn_recoverssm: bool = field(default=False, init=False)
+    """Whether the Qwen4 GDN and PLE layers commit speculative states after sampling."""
 
     # Will be set after profiling.
     num_gpu_blocks: int | None = field(default=None, init=False)
