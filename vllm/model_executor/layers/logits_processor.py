@@ -121,7 +121,11 @@ class LogitsProcessor(PluggableLayer):
             if self.soft_cap is not None:
                 # In place unless the caller owns the logits, so that no second
                 # logits-sized tensor is live.
-                if self.logits_as_input:
+                # Preserve the compact row stride used by the Xe2 logprob
+                # reduction when the LM head has a padded vocabulary.
+                if self.logits_as_input or (
+                    logits.device.type == "xpu" and logits.stride(0) != logits.shape[-1]
+                ):
                     logits = logits / self.soft_cap
                 else:
                     logits.div_(self.soft_cap)
