@@ -548,12 +548,62 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
         driver.free_reserved(base, sum(sizes))
 
 
+class XpuVmmDriver(VmmDriver):
+    """In-process SYCL virtual memory in PyTorch's Level Zero context."""
+
+    dlpack_device_type = 14  # kDLOneAPI
+
+    def __init__(self) -> None:
+        import torch
+        import vllm_xpu_kernels._xpu_C  # noqa: F401
+
+        self._ops = torch.ops._xpu_C
+
+    def ensure_context(self, device_index: int) -> None:
+        import torch
+
+        torch.xpu.set_device(device_index)
+
+    def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not export IPC handles")
+        return self._ops.vmm_granularity(device_index)
+
+    def reserve(self, size: int) -> int:
+        return self._ops.vmm_reserve(size)
+
+    def free_reserved(self, ptr: int, size: int) -> None:
+        self._ops.vmm_free_reserved(ptr, size)
+
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        if export_handle_types:
+            raise RuntimeError("XPU VMM does not export IPC handles")
+        return self._ops.vmm_create(size, device_index)
+
+    def map(self, ptr: int, size: int, handle: int) -> None:
+        self._ops.vmm_map(ptr, size, handle)
+
+    def set_access(self, ptr: int, size: int, device_index: int) -> None:
+        self._ops.vmm_set_access(ptr, size, device_index)
+
+    def unmap(self, ptr: int, size: int) -> None:
+        self._ops.vmm_unmap(ptr, size)
+
+    def release(self, handle: int) -> None:
+        self._ops.vmm_release(handle)
+
+    def export_fd(self, handle: int) -> int:
+        raise RuntimeError("XPU VMM does not export IPC handles")
+
+
 @cache
 def get_vmm_driver() -> VmmDriver:
     import torch
 
     if torch.version.hip is not None:
         return HipVmmDriver()
+    if getattr(torch.version, "xpu", None) is not None:
+        return XpuVmmDriver()
     return CudaVmmDriver()
 
 
